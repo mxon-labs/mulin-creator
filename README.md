@@ -31,13 +31,13 @@ from 29500, and the connection details are recorded in
 **You never need to look at this file yourself** — the bridge reads it and finds everything
 on its own. There's no need to type in the port by hand or copy a token.
 
-**Creator's install path is never written down anywhere.** The bridge doesn't launch
-Creator — it only finds and connects to a window a person already started. So the only
-path that ever goes into configuration is the bridge script itself.
+**Creator's install path is never written down anywhere.** When you start Creator yourself,
+the bridge finds that window. When a task needs a Creator of its own, the AI can start one
+(`start_creator`) — the bridge looks up where the installer put it. So the only path that
+ever goes into configuration is the bridge script itself.
 
 The lock directory is **one per PC** (under the user's AppData). So even with several
-Creator instances running, the lock files all collect in the same place — what determines
-which one you connect to is **whichever window happens to be running**. If more than one
+Creator instances running, the lock files all collect in the same place. If more than one
 is up, see "When more than one Creator window is running" below.
 
 ## Claude Code
@@ -148,25 +148,33 @@ Pick up new versions with `git pull`.
 
 ## When more than one Creator window is running
 
-Every tool call finds its Creator window at call time. With several windows open, the AI
-works in the one with your project — a restart that reopens the same project is followed
-silently. If it can't tell which window you mean, it asks you and pins the session to your
-answer.
+An AI session **attaches** the windows it works in. With a single window running, the first
+tool call attaches it. With several, **tell the AI which project** — "work in the
+CoreLayout window" — and it attaches that window. If you don't, it shows you the windows it
+found and asks.
 
-To pin down exactly which window to operate on yourself, put that window's port into an
-environment variable before the session starts.
+A session can attach more than one window, for example to copy something from project A
+into project B. Then every call names its window, so an edit meant for B can never land in
+A. Several AI sessions can also work in the same window at once — one editing, another
+watching values, say.
+
+While an AI session is attached, Creator's status bar shows **MCP connected** with an icon.
+Hover over it to see each connected client (name, version, folder, and when it last called).
+To disconnect, end or close the AI session itself.
+
+To pin a session to one window's port from the start, set an environment variable before
+the session starts. You can find the port from `list_creator_instances` (ask the AI) or from
+the lock file's name.
 
 ```powershell
 $env:MULIN_MCP_PORT = 29501
 ```
 
-You can find the port from `list_creator_instances` (ask the AI) or from the lock file's name.
-
 ## If the attached window disappears mid-session
 
-Reopening the same project picks the session right back up — no action needed. If only
-windows with a different project are left, the AI asks you which one to use instead of
-guessing.
+The AI does not move on to another window by itself — an edit meant for one project must
+not land in another. It tells you, and attaches the window again once you reopen it or say
+which window to use.
 
 ## When it doesn't work
 

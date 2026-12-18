@@ -14,12 +14,18 @@ segment is `page.path_invalid` rather than an empty result — `"/pou"` is right
 | Path | |
 |---|---|
 | `/projectProperty` · `/globalVariable` · `/systemVariable` · `/addressComment` | Single page |
-| `/dut/struct\|enum\|typedef/<name>` | System data types live in the same place |
+| `/globalVariable/<table>` | A user global variable table — `/globalVariable` itself is the default table |
+| `/dut/struct\|enum\|typedef/<name>` | System data types live in the same place, listed without the `Mulin.` root (`/dut/enum/DeviceState`, `/dut/struct/Redundancy.Status`); the full name `Mulin.DeviceState` opens the same page |
 | `/pou/prg\|fc\|fb/<name>` | One page per POU, whatever language it holds |
 | `/task/configuration` · `/task/monitoring` | |
 | `/controller/operation` · `/controller/configuration` | configuration exists only on certain CPU models |
-| `/externalDevice/<name>` | |
+| `/externalDevice/<name>` | Communication Client — read with `get_external_device`, change through the page tools (`get_page_widgets`·`set_page_field`·`get_page_table`·`set_page_table_cell`·`click_page_button`·`choose_page_menu`). OPC UA Client channel variables are added from the server node tree with `choose_page_menu` ("Add To Channel") after connecting |
+| `/commServer/ModbusTcp\|OpcUa\|Web` | Communication Server — read and change with `get_comm_server`·`update_comm_server`, not the page tools |
 | `/redundancy` · `/redundancy/operation` · `/redundancy/configuration` | the first two exist only when redundancy is on; the third also needs the CPU model |
+| `/ethercat` | EtherCAT configuration — exists only when the CPU is a Linux PC |
+| `/library/<name>` | A referenced library's document page — pins, methods and help of its items |
+| `/librarySettings` | Library project only — the package's settings and contents |
+| `/testApp/...` | Library project only — the test app's pages carry this prefix (`/testApp/pou/prg/Main`); the library side has none |
 
 - **A missing `configuration` page is not a fault to report.** Both `/controller/configuration`
   and `/redundancy/configuration` are gated on the CPU being one of a specific few models —

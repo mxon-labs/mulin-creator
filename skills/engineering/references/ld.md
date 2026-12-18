@@ -8,13 +8,11 @@ them** — every element has `from`/`to` (line ids). This is exactly the shape
 
 ```json
 {
-  "lines": [{"id": 0, "role": "start"}, {"id": 1}, {"id": 2}, {"id": 3, "role": "end"}],
+  "lines": [{"id": 0, "role": "start"}, {"id": 1}, {"id": 2, "role": "end"}],
   "elements": [
     {"localId": 1, "type": "contact", "value": "cA", "from": 0, "to": 1},
-    {"localId": 2, "type": "contact", "value": "cB", "from": 0, "to": 2},
-    {"localId": 3, "type": "contact", "value": "cC", "from": 1, "to": 3},
-    {"localId": 4, "type": "contact", "value": "cD", "from": 2, "to": 3},
-    {"localId": 5, "type": "contact", "value": "cE", "from": 1, "to": 2}
+    {"localId": 2, "type": "contact", "value": "cB", "from": 0, "to": 1},
+    {"localId": 3, "type": "contact", "value": "cC", "from": 1, "to": 2}
   ]
 }
 ```
@@ -23,9 +21,12 @@ them** — every element has `from`/`to` (line ids). This is exactly the shape
 contact. `localId` is not trimmed: read always sends it, and `set_ld_networks` **requires
 it on every element** (omit it and they all default to 0 and collide, `params.invalid`).
 
-cE is a **bridge** crossing between the two branches. `set_ld_networks` accepts any
-arbitrary line graph that doesn't decompose into series/parallel — there's no constraint
-like "only series is allowed" or "branches must merge at the same point." The example has
+cA and cB branch off the left rail and merge at line 1; cC follows in series.
+**`set_ld_networks` takes only graphs that fold into series and parallel blocks** — the
+editor can draw nothing else. A **bridge** (an element crossing between two parallel
+branches) is refused with `ld.topology_not_series_parallel` and nothing is written; unfold
+it by putting the same contact on each branch it would have served. Parallel branches are
+drawn top to bottom in the order their first element appears in `elements`. The example has
 no coil, so building it as-is triggers `WMD02005 "Uncompleted logic exists.."` — two
 periods, if you match that string against build output.
 
@@ -72,10 +73,25 @@ the server still demands it**, as a check that the element is the kind you think
 (a mismatch is `ld.type_change_not_supported`).
 **There is no `loop` kind** — FOR·NEXT·BREAK are `function` values of a `box`.
 
-- If you don't know a box's parameter names, **`read_manual(keyword: "TON")`** gives pin
-  names, types, and direction. You can also insert a box specifying only the function
-  first and look at `params` in the response. **Don't try `list_variables`** — it only
+- If you don't know a box's parameter names, **`get_instruction(name: "TON")`** gives its
+  pins in box order — direction, accepted types, which are rails, and for a function
+  block the unnamed instance slot. `available: false` there (or in `list_instructions`)
+  means this project's device can't use it. **Don't try `list_variables`** — it only
   knows the project's own POUs, so a standard function name comes back `pou.not_found`.
+- **An instruction that lives in a namespace is named with it** — `Redundancy.Switchover`,
+  not `Switchover`. The bare name fails with `ld.function_not_found` unless the POU's USING
+  list opens `Redundancy` (the error says so).
+  Use the `name` from `list_instructions` as is; the full name (`Mulin.Redundancy.Switchover`)
+  is accepted too, and reads always return the namespaced form. A name that matches more than
+  one instruction is `ld.function_ambiguous` — the message lists the candidates.
+  The same goes for the project's own FC/FB in a namespace (`Conveyor.Belt` from
+  `list_pous`); only a POU in that same namespace, or one that USINGs it, may write the bare
+  `Belt` — and the stored box still reads back as `Conveyor.Belt`.
+- **Built-in counters and timers have one box name per width, and the name is the width.**
+  `CTU`·`CTD`·`CTUD`·`CTR`·`TON_C`·`TMR_C` are INT; the `_DINT`·`_LINT`·`_UDINT`·`_ULINT`
+  names take the wider types. `TP`·`TON`·`TOF` are TIME; `TP_LTIME`·`TON_LTIME`·`TOF_LTIME`
+  take LTIME. There is no `CTU_INT` or `TP_TIME` box — to count past 32767, change `function`
+  to a wider name and declare the instance with that same name.
 - `params` accepts either an array or a name map, meaning the same thing either way.
   **`update_ld_element` merges** (only the names you give change);
   **`insert_ld_element`·`set_ld_networks` replace the whole thing**.
@@ -110,10 +126,9 @@ to box, box to loop, loop to box, loop to loop). Since the whole pin set changes
 **Placement is constrained, and only `build_project` enforces it** — a bad layout is
 accepted here and fails at build time. `FOR`/`NEXT` must each be the *only* element in their
 network (`EMD02090`/`EMD02091`); `BREAK` must be *last* in its network (`EMD02129`);
-`RETURN` is rejected inside a PRG — FC/FB only (`EMD02130`) — and `END` is rejected outside
-one — program only (`EMD02136`). **A PRG's early-exit substitute is `jump` to a network
-`label`**, placed where `RETURN` would have gone; `END` is not that substitute, because it
-stops the rest of the task period as well, not just this program.
+`END` is rejected outside a PRG — program only (`EMD02136`). `RETURN` works in PRG, FC and
+FB alike. **In a PRG, pick `RETURN` to skip the rest of this program only**; `END` also
+skips the remaining programs of the task for this period.
 
 A `jump` checks its `label` against labels **written earlier in the same call**, not just
 the live model — writing a label and jumping to it in one `set_ld_networks` call works. A
@@ -147,7 +162,7 @@ are unaffected** — `OR`, `MOVE`, `EQ` keep every pin live.
 Thirteen functions —
 `ADD`·`MUL`·`SUB`·`DIV`·`AND`·`OR`·`XOR`·`MAX`·`MIN`·`MUX`·`AVG`·`CONCAT`·`COMB_BIT` —
 grow new pins beyond their defined set if you give `IN3`·`IN4`… and so on. The prefix is
-`IN`, except `S` for `CONCAT` and `BIT` for `COMB_BIT`.
+`IN`, except `BIT` for `COMB_BIT` (`CONCAT` used `S` until 2026-11-11; it is `IN` now).
 
 - **They can only be created at insertion time.** Trying to add a new extension pin to an
   already-placed box via `update_ld_element` gives `ld.param_not_found` (which points you
@@ -159,9 +174,16 @@ grow new pins beyond their defined set if you give `IN3`·`IN4`… and so on. Th
   and `IN4` get created too, with empty values. There's no way to create just one specific
   number.
 - **The cap is 16 total, same as the GUI** (only `COMB_BIT` is 8; exceeding it gives
-  `ld.param_limit_exceeded`). The pin number usually equals the total count, but
-  **`CONCAT`'s defined parameters `IN1`·`IN2` use a different prefix than `S`, so they're
-  counted separately** — it passes up through `S14` and gets rejected starting at `S15`.
+  `ld.param_limit_exceeded`). The pin number equals the total count — `IN16` passes and
+  `IN17` is rejected.
+
+### Variable names in values
+
+Names resolve without regard to case, but the generated C++ does not — so a write stores
+every variable, member and index-variable name in the case it was declared (`ga` → `Ga`,
+`g_st.AB` → `G_St.aB`, `arr[I]` → `arr[i]`), the same way the Creator editor's autocomplete
+does. The EXTERNAL row it adds uses that declared name too. A name that matches nothing is
+kept exactly as you sent it.
 
 ### Placement and network properties
 

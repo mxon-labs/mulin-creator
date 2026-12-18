@@ -37,14 +37,14 @@ watching that screen.
 the order of minutes. Calling them again because they seem slow just runs the same job
 twice.
 
-**The device.** `download_to_device`, `start_plc`, `stop_plc`, and `reset_plc` **change
-real equipment.** If the user hasn't directed it on the spot, **ask first.** A download to
+**The device.** `download_to_device`, `start_plc`, `stop_plc`, `reset_plc`, and
+`choose_device_menu_item` **change real equipment.** If the user hasn't directed it on the spot, **ask first.** A download to
 a device that is running is refused, not half-applied; the irreversible moment is the other
 side — **a successful download can put the device into RUN by itself**, and a running PLC
 moves physical outputs.
 
 **Deleting a POU.** `delete_pou` answers its own confirmation dialog — nobody gets a second
-look. For a C++ POU it takes the `Cxx/<name>/` folder with it, hand-written `.cpp`/`.h`
+look. For a C++ POU it takes its C++ folder (`Cxx/<Prg|Fb|Fc>/<tree folder>/<short name>/`) with it, hand-written `.cpp`/`.h`
 included, and **these tools have no way to put it back.** If the user didn't ask for it on
 the spot, **ask first** (`references/pou.md`).
 
@@ -62,7 +62,7 @@ you" below.
 - **Don't invent paths or names.** Get them from `list_pages`, `list_pous`, `list_duts`,
   `list_variables`, `list_instructions`. A nonexistent instruction name isn't rejected
   when you put it into ladder — it blows up at build time instead. If you're not sure, use
-  `search_manual`/`read_manual`.
+  `get_instruction` (pins) or `search_manual`/`read_manual` (the manual page).
 - **Before writing, read `get_object_data` once with `schema: true`.** There's no other
   way to learn the range (`min`/`max`) and the allowed enum values (`options[].value`) —
   guessing from the header data type gets it wrong (task priority looks like it caps at
@@ -82,11 +82,12 @@ you" below.
   (so 0 for the first member).
 - **Read the response's `warnings`.** This contract reports several kinds of bad input as
   a warning rather than a rejection, so a call that reports success can still be wrong.
-- **Don't give `namespace` a value.** Five tools
-  (`add_dut`·`update_dut`·`add_pou`·`add_variable`·`update_variable`) carry it in their
-  schema, but any value is rejected with `namespace.unsupported`. Omit it, or pass an
-  empty string. **Don't qualify names either** — what you create lands in the global scope
-  and only built-in elements live inside `Mulin`, so a bare name is never ambiguous.
+- **An FC, FB or DUT can live in a namespace; its name is then the qualified one.**
+  `list_pous`·`list_duts` return `Conveyor.Belt` with `namespace: "Conveyor"` — pass that
+  qualified `name` to every other tool (page paths, `pou`, `dataType`, ladder `function`).
+  The bare `Belt` is only visible inside a POU of the same namespace, or one whose USING
+  list opens it (`update_pou`, see `references/pou.md`). Global variables
+  can't have a namespace (`namespace.unsupported`), and neither can a PRG.
 - **One call is one unit.** Even when a call spans several nodes or members, if any one of
   them fails validation **nothing at all is written** — nothing is left half-changed.
   Failure doesn't stop at the first item either; it is collected per path, so read the
@@ -111,28 +112,37 @@ one. When one does appear, every call rejects with `creator.busy` until it is an
 2. `set_dialog_field` / `click_dialog_button` — answer it.
 3. Retry the original call; it now proceeds.
 
-This trio matters most for a **different** Creator window stuck behind a dialog — a
-crash-recovery prompt, for instance — while a person works the window you're attached to.
-`list_creator_instances` lists every detected window including that one (it has no project
-open yet, so its `projectPath` comes back empty). Pin to it with `use_creator_instance`,
-close the dialog, and the session is no longer stuck between two windows with no way to
-choose. **Pinning moves the session's target** — once the dialog is closed, `use_creator_instance`
-back to the window you were actually working in before you continue, or the next call lands
-in the wrong window.
+If `creator.busy` carries `detail.started: true`, the call itself raised the dialog: the work
+already began and is paused beneath it, and answering lets it finish. Do **not** retry
+then — query the state instead (`get_project_status`, `list_pous` …), or it runs twice.
+
+A window that `start_creator` just opened may already show one (a crash-recovery prompt,
+for instance) — its result lists them. They are the user's decisions; report them, and
+answer only what the user told you to.
 
 ## Connection
 
-The connection sorts itself out; you never need to diagnose it. Every call finds its Creator
-window at call time — start order, restarts and several open windows are all handled.
-When a call comes back with one of these, do exactly what it says:
+This session **attaches** Creator windows. With exactly one window running, the first call
+attaches it. Otherwise:
 
-- `creator.not_running` — ask the user to start MuLiN Creator and stop. Do not work around it.
-- `creator.target_ambiguous` / `creator.project_mismatch` — show the candidates in the error,
-  ask the user which window or project, then `use_creator_instance` with that port. Never pick.
+- **The user named a project** → `attach_creator` with it. Never pick a window yourself.
+- **The task needs a Creator of its own** → `start_creator`, and `close_creator` when done.
+  Never start Creator from a shell — the window would not be attached.
+- **Two or more windows attached** (copying from project A into B, say) → every call needs
+  `window`. Missing it fails instead of editing the wrong project — add it, don't guess.
+- **Another project is open in the window** → it may be the user's other work. Do not close
+  it; attach or start another window.
+
+Other sessions may use the same window at the same time. When a call comes back with one of
+these, do exactly what it says:
+
+- `creator.not_running` — ask the user to start Creator, or `start_creator` if the task fits.
+- `creator.target_ambiguous` — attach by the project the user named, or show the candidates and ask.
+- `creator.window_gone` — the window closed. Do not move to another one on your own.
 - `creator.connection_lost` — the result is unknown. Read the state before sending again.
 - `creator.tool_unsupported` — that Creator is older than this plugin's tool list. Tell the user.
 
-`list_creator_instances` shows the current target and every window, with versions.
+`list_creator_instances` shows the attached windows and every window found, with versions.
 
 ## Where the rest of this lives
 
@@ -142,10 +152,13 @@ This file is the whole of what always applies. Everything else is loaded on dema
 | Before you | Read | What skipping it costs |
 |---|---|---|
 | do anything with pages — always, once per session | `references/pages.md` | You guess a path, or hand the user a key instead of a name. |
-| touch a POU (`*_pou*`) | `references/pou.md` | You ask the wrong tool for a box's pins and misread `pou.not_found`. |
-| declare or read a variable (`*_variable*`, `*_watched_values`) | `references/variable.md` | You report a pulse as absent that the sampling period simply never saw. |
+| touch a POU or a tree folder (`*_pou*`, `*_folder*`) | `references/pou.md` | You ask the wrong tool for a box's pins and misread `pou.not_found`. |
+| declare or read a variable (`*_variable*`, `*_watched_values`, `*_watch_list`) | `references/variable.md` | You report a pulse as absent that the sampling period simply never saw. |
 | call any `*_ld_*` tool | `references/ld.md` | A bad layout gets accepted here and fails at build time. |
 | call any `*_dut*` tool | `references/dut.md` | You send `before` to a tool that rejects half its fields. |
 | call `get_object_data`/`update_object_data` | `references/settings.md` | You write the switch and its settings in one call and get `data.unavailable`. |
 | touch a task (`*_task*`, `*_prg_*task`) | `references/tasks.md` | You hunt for one tool that does structure and values at once. |
 | build, download, or touch the device (`build_project`, `*_to_device`, `*connect_device`, `*_device_status`, `*_plc`, `*_monitoring`, `*_simulation`) | `references/device.md` | You act on equipment without establishing which equipment it is. |
+| use a menu, a file picker, a dock or a screenshot (`*menu_item*`, `list_tree_nodes`, `answer_file_dialog`, `list_docks`, `capture_screen`) | `references/menus.md` | You run a menu item twice, or report a file saved that was never written. |
+| touch a library (`*_librar*`), or meet `library{}` on a POU or DUT | `references/library.md` | You uninstall a package other projects still reference. |
+| call any `*_cxx_editor*` tool | `references/cxx-editor.md` | You type over the user's cursor, or hunt for a way around the blocked clipboard. |

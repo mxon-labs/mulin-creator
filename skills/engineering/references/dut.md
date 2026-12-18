@@ -1,12 +1,12 @@
 # User-defined types (DUT)
 
-`list_duts` gives name, kind, `system`, `memberCount`, and `comment` when there is one — it
+`list_duts` gives name, `dutType`, `system`, `memberCount`, and `comment` when there is one — it
 **never carries `members`**. Check `memberCount` and fetch only what you need with
 `get_dut`. **There is no tool that returns everything at once.**
 
 - There are **only three kinds — struct, enum, typedef.** Union and FB types are rejected,
   but by different codes depending on where you meet them: **looking one up** gives
-  `dut.out_of_contract`, while `add_dut(kind: "union")` is just `params.invalid` — `kind`
+  `dut.out_of_contract`, while `add_dut(dutType: "union")` is just `params.invalid` — `dutType`
   only ever parses as those three. Only the FB message names somewhere else to look
   (`list_pous`); the union and base-type messages don't.
 - **The name has to be free across the whole project, not just among DUTs.** `dut.name_taken`
@@ -23,14 +23,29 @@
   members** — an empty `members[]` won't create one, and you can't delete the last
   remaining member either.
 - An enum's underlying type is **fixed at INT** (there's no argument to change it).
-- `array` has **different notation for input and output** — you write `"[0..9]"`, but
-  `get_dut` returns `"ARRAY [0..9] OF DINT"`. The parser reads only the bracketed range,
-  so **sending back either form works.** It is not unlimited, though: **each bound is at
-  most five digits and there are at most three dimensions**, so `"[0..200000]"` is
-  `dut.invalid` — and the message spells those limits out, so read it instead of guessing.
+- A struct member's `array` has **different notation for input and output** — you write
+  `"[0..9]"`, but `get_dut` returns `"ARRAY [0..9] OF DINT"`. The parser reads only the
+  bracketed range, so **sending back either form works.** It is not unlimited, though:
+  **each bound is at most five digits and there are at most three dimensions**, so
+  `"[0..200000]"` is `dut.invalid` — and the message spells those limits out, so read it
+  instead of guessing.
+- **A typedef can't carry an array range (or a value range) of its own.** `add_dut` and
+  `update_dut` take a typedef's `array`·`minimum`·`maximum` only as empty strings — a value
+  is `params.invalid`, the same as on the Creator screen. This is about the typedef
+  definition only: **arrays built from a typedef work as usual** — a variable
+  (`add_variable`'s `array`) or a struct member can be `ARRAY [0..9] OF MyInt`. If `get_dut`
+  shows an `array` on a typedef, it came from an older file; the generated code drops it,
+  and `update_dut` with `array: ""` turns it off.
 - **Leaving `name` out of `add_dut` doesn't fail** — it creates the type under a generated
   name (`Struct1`, `Struct2`, … — no underscore), exactly as the tree's "new" command does.
   If you meant to name it, look under that generated name rather than creating a second one.
+
+- **A DUT can live in a namespace** — `add_dut` with `namespace`, or a dotted `name`
+  (`Conveyor.Speed`); both at once must agree (`namespace.mismatch`). Its `name` everywhere
+  after that is the qualified one, and `list_duts`·`get_dut` add `namespace`.
+  `update_dut` with `namespace` moves it (`""` = global, omitted = unchanged);
+  `rename_dut` with a dotted `newName` renames and moves at once. Variables and members
+  that use the type follow. `before` carries `namespace`, so sending it back undoes a move.
 
 **The project tree doesn't follow along.** `add_dut`·`delete_dut`·`rename_dut` don't
 refresh the tree view — the value changes correctly and
@@ -66,12 +81,11 @@ call yourself, and sending `before` as-is fails immediately.
   missing `newName`, and reading it as the subject renames the wrong direction.
 - **`update_dut`** — `before` carries only the fields that can change; **it has no `name`**,
   which the tool requires. Add it yourself: `{name: <the type's name>, ...before}`.
-- **`update_dut` on a typedef that had no `array`** — `before` carries `array` only if
-  there already was one, and the tool ignores the key when it is absent, so replaying
-  `before` leaves the array you just added in place. An empty string won't remove it either
-  (`dut.invalid`). **Adding an array to a typedef is, in practice, not revertible through
-  this path** — decide before you do it, not after.
+- **`update_dut` on a typedef from an older file** — `before` may carry a non-empty `array`,
+  `minimum` or `maximum` left from before those were blocked. Sending such a value back is
+  `params.invalid`; send those keys as empty strings or leave them out.
 - **`delete_dut`** — `before` also carries `system` and `memberCount`, and `add_dut` rejects
   those as unrecognized fields. **Pick out only the fields `add_dut` accepts** — for
-  struct·enum: `{kind, name, comment, members}`; for typedef: `{kind, name, comment,
-  referenceType, array, minimum, maximum}`. Bookmarks are gone regardless.
+  struct·enum: `{dutType, name, comment, members}`; for typedef: `{dutType, name, comment,
+  referenceType}` (add `array`·`minimum`·`maximum` only as empty strings). Bookmarks are
+  gone regardless.

@@ -12,7 +12,8 @@ aimed at the wrong one.
 
 - **The identity of the device is a project setting**, not something a status call reports.
   Read `/connection` with `get_object_data` — `address` and `secondaryAddress` are the
-  answer, and `references/settings.md` explains why a redundant project has two of them
+  answer (in Virtual IP mode, `connectViaVirtualIp` on, it is `virtualIpAddress`), and
+  `references/settings.md` explains why a redundant project has two of them
   that are easy to mix up. Say which one you are about to act on before you act.
 - **`get_device_status` answers a different question** — whether the link is up and what
   the device is doing (`state`, `operatingState`). Useful, and necessary, but it will not

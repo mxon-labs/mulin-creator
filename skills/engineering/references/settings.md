@@ -8,11 +8,11 @@ the nodes below it.
 ```
 /                            root = the project
 ├── info                     project properties (organization, author, memo, version)
-├── connection               device address Creator connects to (address, secondaryAddress)
+├── connection               device address Creator connects to (address, secondaryAddress, virtualIpAddress, connectViaVirtualIp)
 ├── device/settings          operating settings (powerOnMode)
 ├── secondaryDevice/settings backup device settings (always present; writable only with redundancy on)
 ├── redundancy               enabled — the redundancy switch
-│   └── settings             link settings (interfaceName, two addresses, connectionTimeoutMs, communicationTimeoutMs, heartbeatTimeoutMs, heartbeatMissCount, peerLossPolicy)
+│   └── settings             link settings (interfaceName, two link addresses, virtualAddress, connectionTimeoutMs, communicationTimeoutMs, heartbeatTimeoutMs, heartbeatMissCount, peerLossPolicy, failbackEnabled, userSwitchoverEnabled)
 └── tasks/<name>             a branch of its own
 ```
 
@@ -44,15 +44,15 @@ But *where* the marker appears differs, and only one of the two is visible in th
   a `powerOnMode` write that fails failed for some other reason — don't go looking for
   availability.
 - **Key level** — the key's **scalar turns into a `{value, availability, reason}` object**.
-  In practice `/connection/secondaryAddress` is the only key that does this, so this is a
-  shape to recognise, not a pattern to generalise.
+  In practice `/connection/secondaryAddress`, `/connection/virtualIpAddress` and
+  `/connection/connectViaVirtualIp` are the only keys that do this, so this is a shape to recognise, not a pattern to generalise.
 - **`schema: true` suppresses the key-level wrapper entirely** — it only exists on the
   plain-value path. Don't use a schema read to find out what's writable.
 
 ## What actually blocks a write here
 
-- **`/connection` is locked outright while the device is connected.** The whole node, both
-  addresses — the message tells you to `disconnect_device` and retry. Since you usually
+- **`/connection` is locked outright while the device is connected.** The whole node, every
+  key — the message tells you to `disconnect_device` and retry. Since you usually
   come here as part of getting ready to download, this is the single most likely rejection
   in this file, and it is *not* the redundancy trap below.
 - **The very first thing you'll probably try doesn't work** — turning the redundancy switch
@@ -79,3 +79,28 @@ A common setup wires maintenance access through a management network and the red
 heartbeat through a dedicated port. Assuming they're the same value and reading or writing
 only one leaves you downloading to the wrong device, or with a redundancy link that never
 connects.
+
+### Virtual IP — a third address, optional
+
+`/redundancy/settings` also takes `virtualAddress`: one IPv4 shared by the pair that the
+**Active** device attaches to its own NIC on the same subnet, so HMIs and upstream servers
+reach whichever device is Active without reconnecting. Empty means off. It must differ from
+`primaryLinkAddress` and `secondaryLinkAddress` and from `address`/`secondaryAddress` of
+`/connection` (the build rejects either clash).
+
+`/connection` takes two more keys. `virtualIpAddress` is the address Creator connects to in
+Virtual IP mode — usually the same value as `virtualAddress`, but it is a connection setting
+of its own (the device attaches `virtualAddress`; Creator dials `virtualIpAddress`), and nothing
+copies one into the other over this contract — set it yourself (the dialog copies it the first
+time Virtual IP is selected). Empty means none; writing it empty (or `0.0.0.0`) also
+switches `connectViaVirtualIp` off.
+`connectViaVirtualIp` (boolean, default `false`, available only when redundancy is on and
+`virtualIpAddress` is set; Ethernet (TCP) connection only — both are dropped on save otherwise)
+makes Creator open **one** session to `virtualIpAddress` instead of two sessions to `address` and
+`secondaryAddress`. **A download in that mode reaches the Active device only** (with the build
+for that device's type) — the Standby keeps its current program until it is downloaded as well
+(switch over and download again, or switch the mode off to download to both devices at once).
+
+Availability is checked against the state before the call, so write `virtualIpAddress` first
+and `connectViaVirtualIp` in a later call — both in one call while `virtualIpAddress` is still
+empty is rejected with `data.unavailable`, and the whole call, `virtualIpAddress` included, is discarded.

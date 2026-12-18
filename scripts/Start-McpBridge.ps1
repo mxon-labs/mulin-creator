@@ -6,10 +6,13 @@
     Bridges between a client that talks to an MCP server only over stdio (such as Claude Code
     or Codex) and MuLiN Creator, which speaks HTTP. The bridge is the session's MCP server —
     it answers `initialize`, `tools/list`, and `ping` itself, immediately, using its own
-    bundled tool catalog rather than asking Creator. Only `tools/call` is sent to Creator,
-    and the target window is resolved fresh on every call (Resolve-McpTarget) rather than
-    fixed once at startup — this session is bound to a project, not to a Creator process, so
-    restarting Creator and reopening the same project keeps working with no user action.
+    bundled tool catalog rather than asking Creator. Only `tools/call` is sent to Creator.
+
+    The session holds the Creator windows it attached — start_creator starts one, and
+    attach_creator attaches a running one by project, pid, or port. With exactly one window
+    running, the first call attaches it on its own. With two or more attached, every call
+    names its window with the "window" argument (Resolve-McpTarget). A window that goes away
+    is reported, never replaced by another one.
 
     If no Creator is running (or none matches), a tools/call fails with a `creator.*` tool
     error instead of the bridge waiting or exiting — the client never restarts a dead stdio
@@ -19,12 +22,11 @@
     install PowerShell 7 separately.
 
 .PARAMETER Port
-    Pins this session to the Creator listening on this port. If omitted, checks the
-    `MULIN_MCP_PORT` environment variable, and if that is not set either, the target is
-    resolved automatically on every call.
-    Priority: -Port > MULIN_MCP_PORT > automatic selection.
-    A pinned port that has no lock file or does not answer is not a startup error — every
-    tools/call reports `creator.not_running` for that port until it comes up.
+    Limits the automatic first attach to the Creator listening on this port. If omitted,
+    checks the `MULIN_MCP_PORT` environment variable. Priority: -Port > MULIN_MCP_PORT.
+    It does not affect attach_creator or start_creator. A pinned port that has no lock file
+    or does not answer is not a startup error — the automatic attach reports
+    `creator.not_running` for that port until it comes up.
 
 .PARAMETER Doctor
     Instead of acting as a bridge, prints item by item whether it found a Creator to
@@ -72,7 +74,7 @@ function Get-McpLockDirectoryPath
 .DESCRIPTION
     Silently skips broken files (partially written, missing required fields). The returned
     objects carry the JSON fields of the lock file as-is
-    (pid, port, token, transport, mcpUrl, projectPath, appName, version, startedAt).
+    (pid, port, token, transport, mcpUrl, projectPath, title, ready, appName, version, startedAt).
 #>
 function Get-McpLockInfos
 {
@@ -254,25 +256,54 @@ function Test-McpProcessAlive
 
 <#
 .SYNOPSIS
-    Pings every candidate and reports {port, pid, projectPath, version, alive} for each. This is the
-    shape list_creator_instances and the creator.target_ambiguous / creator.project_mismatch
-    error detail use.
+    Whether a lock says its window has finished starting up. A lock with no "ready" field was
+    written by a Creator that predates the field — it is treated as ready.
+#>
+function Test-McpLockReady
+{
+    param($Lock)
+
+    if ($null -eq $Lock.PSObject.Properties['ready']) {
+        return $true
+    }
+    return [bool]$Lock.ready
+}
+
+<#
+.SYNOPSIS
+    A lock's string field, or '' when the field is missing — older Creators write fewer fields.
+#>
+function Get-McpLockField
+{
+    param($Lock, [Parameter(Mandatory)][string]$Name)
+
+    if ($null -eq $Lock.PSObject.Properties[$Name]) {
+        return ''
+    }
+    return [string]$Lock.$Name
+}
+
+<#
+.SYNOPSIS
+    Reports {port, pid, projectPath, title, version, ready, alive, attachedBySession} for each
+    lock. This is the shape list_creator_instances and the error details use.
 #>
 function Get-McpInstanceCandidates
 {
-    param([array]$Locks, [Parameter(Mandatory)][scriptblock]$PingTest)
+    param([array]$Locks, [Parameter(Mandatory)][scriptblock]$PingTest, [array]$Attached = @())
 
     return @($Locks | ForEach-Object {
-        $version = ''
-        if ($null -ne $_.PSObject.Properties['version']) {
-            $version = [string]$_.version
-        }
+        $lock = $_
+        $held = @($Attached | Where-Object { Test-McpInstanceMatches $_ $lock })
         [pscustomobject]@{
-            port        = [int]$_.port
-            pid         = [int]$_.pid
-            projectPath = $_.projectPath
-            version     = $version
-            alive       = [bool](& $PingTest $_)
+            port              = [int]$lock.port
+            pid               = [int]$lock.pid
+            projectPath       = Get-McpLockField $lock 'projectPath'
+            title             = Get-McpLockField $lock 'title'
+            version           = Get-McpLockField $lock 'version'
+            ready             = Test-McpLockReady $lock
+            alive             = [bool](& $PingTest $lock)
+            attachedBySession = ($held.Count -gt 0)
         }
     })
 }
@@ -283,139 +314,203 @@ function Get-McpInstanceCandidates
 
 <#
 .SYNOPSIS
-    Decides which Creator a tools/call goes to, from the lock files, a ping callback, the
-    session's current target and the call itself. Pure — no HTTP, no lock directory.
+    The locks a "window" string names. Tried in order, and the first step that matches anything
+    wins: (1) all digits — the port; (2) a project path — a .mdp file is compared by its parent
+    directory, since a lock's projectPath is the project directory; (3) the project title,
+    ignoring case.
+#>
+function Select-McpLocksByTarget
+{
+    param([array]$Locks, [Parameter(Mandatory)][string]$Target)
+
+    $text = $Target.Trim()
+    if ($text -match '^\d+$') {
+        $byPort = @($Locks | Where-Object { [int]$_.port -eq [int]$text })
+        if ($byPort.Count -gt 0) {
+            return $byPort
+        }
+    }
+
+    $pathText = $text
+    if ($pathText -match '\.mdp$') {
+        $pathText = Split-Path -Parent $pathText
+    }
+    $wanted = ConvertTo-ComparablePath $pathText
+    $byPath = @($Locks | Where-Object { (ConvertTo-ComparablePath (Get-McpLockField $_ 'projectPath')) -eq $wanted })
+    if (($wanted -ne '') -and ($byPath.Count -gt 0)) {
+        return $byPath
+    }
+
+    return @($Locks | Where-Object { (Get-McpLockField $_ 'title') -ne '' -and (Get-McpLockField $_ 'title') -ieq $text })
+}
+
+<#
+.SYNOPSIS
+    Decides which Creator window a tools/call goes to. Pure — no HTTP, no lock directory.
 .DESCRIPTION
-    The session is bound to a project, not to a process: restarting Creator and reopening the
-    same project lands on the same target. Rules are applied top to bottom; the first match
-    wins. What each rule protects against is in the comments next to it.
+    The session holds the windows it attached to ($Attached: {port, pid, projectPath, title}).
+    Rules, first match wins:
+      0. target given  — the one attached window it names.
+      1. two or more attached, no target — creator.window_required. There is no implicit
+         "current" window: forgetting to say which window must fail, not edit the other one.
+      2. one attached  — that window.
+      3. none attached — attach automatically, but only if the session has never attached
+         before ($AutoAttachAvailable) and exactly one ready window is running.
+    An attached window whose process has exited is "gone": it is reported, never replaced by
+    another window. Gone entries are returned in .Gone so the caller can drop them. A window
+    whose lock could not be read or whose ping failed while its process still runs is only
+    "not responding" (creator.not_responding) — Creator rewrites its lock atomically and a read
+    can land in that moment, so one missed read must not drop the window for good.
 .OUTPUTS
-    Target (the lock to send to) — or Code/Message/Detail for a tool error.
+    {Target; Code; Message; Detail; AutoAttached; Gone}
 #>
 function Resolve-McpTarget
 {
     param(
         [array]$Locks,
         [Parameter(Mandatory)][scriptblock]$PingTest,
-        $Current = $null,
-        [string]$ToolName = '',
-        $ToolArgs = $null,
-        [int]$PinnedPort = 0
+        [array]$Attached = @(),
+        [bool]$AutoAttachAvailable = $true,
+        [string]$Target = '',
+        [int]$PinnedPort = 0,
+        [scriptblock]$ProcessAliveTest = { param($processId) $false }
     )
 
     $alive = @($Locks | Where-Object { & $PingTest $_ })
+    $held = @()
+    $gone = @()
+    $unreachable = @()
+    foreach ($entry in $Attached) {
+        $lock = @($alive | Where-Object { Test-McpInstanceMatches $entry $_ }) | Select-Object -First 1
+        if ($null -ne $lock) {
+            $held += $lock
+            continue
+        }
+        # Another process answering on the same port means this one is certainly gone.
+        $replaced = @($alive | Where-Object { [int]$_.port -eq [int]$entry.port }).Count -gt 0
+        if ((-not $replaced) -and (& $ProcessAliveTest ([int]$entry.pid))) {
+            $unreachable += $entry
+        } else {
+            $gone += $entry
+        }
+    }
 
+    if (-not [string]::IsNullOrWhiteSpace($Target)) {
+        $hits = @(Select-McpLocksByTarget -Locks $held -Target $Target)
+        if ($hits.Count -eq 1) {
+            return New-McpTargetResult -Target $hits[0] -Gone $gone
+        }
+        if ($hits.Count -gt 1) {
+            return New-McpTargetResult -Gone $gone -Code 'creator.target_ambiguous' -Message (
+                "window '$Target' matches more than one attached MuLiN Creator window. Use the port as window instead.") `
+                -Detail ([ordered]@{ candidates = @(Get-McpInstanceCandidates -Locks $hits -PingTest $PingTest -Attached $Attached) })
+        }
+        $unreachableHits = @(Select-McpLocksByTarget -Locks $unreachable -Target $Target)
+        if ($unreachableHits.Count -gt 0) {
+            return New-McpNotRespondingResult -Entry $unreachableHits[0] -Gone $gone
+        }
+        $goneHits = @(Select-McpLocksByTarget -Locks $gone -Target $Target)
+        if ($goneHits.Count -gt 0) {
+            return New-McpWindowGoneResult -Entry $goneHits[0] -Gone $gone
+        }
+        $unheld = @(Select-McpLocksByTarget -Locks $alive -Target $Target)
+        return New-McpTargetResult -Gone $gone -Code 'creator.window_not_attached' -Message (
+            "window '$Target' is not a window this session has attached. If it is the right window, " +
+            'call attach_creator first, then retry this call.') `
+            -Detail ([ordered]@{
+                attached   = @(Get-McpInstanceCandidates -Locks $held -PingTest $PingTest -Attached $Attached)
+                candidates = @(Get-McpInstanceCandidates -Locks $unheld -PingTest $PingTest -Attached $Attached)
+            })
+    }
+
+    if (@($Attached).Count -ge 2) {
+        return New-McpTargetResult -Gone $gone -Code 'creator.window_required' -Message (
+            'This session has more than one MuLiN Creator window attached. Add "window" (project name, ' +
+            'project path, or port) to say which window this call is for, and send it again. Do not guess.') `
+            -Detail ([ordered]@{ attached = @(@($Attached) | ForEach-Object {
+                $entry = $_
+                [ordered]@{ port = [int]$entry.port; pid = [int]$entry.pid; projectPath = $entry.projectPath
+                    title = $entry.title; gone = (@($gone | Where-Object { Test-McpInstanceMatches $_ $entry }).Count -gt 0) }
+            }) })
+    }
+
+    if (@($Attached).Count -eq 1) {
+        if ($held.Count -eq 1) {
+            return New-McpTargetResult -Target $held[0] -Gone $gone
+        }
+        if ($unreachable.Count -eq 1) {
+            return New-McpNotRespondingResult -Entry $unreachable[0] -Gone $gone
+        }
+        return New-McpWindowGoneResult -Entry $gone[0] -Gone $gone
+    }
+
+    if (-not $AutoAttachAvailable) {
+        return New-McpTargetResult -Gone $gone -Code 'creator.window_not_attached' -Message (
+            'This session has no MuLiN Creator window attached. Use attach_creator (with the project ' +
+            'the user named) or start_creator, then retry this call.') `
+            -Detail ([ordered]@{ candidates = @(Get-McpInstanceCandidates -Locks $alive -PingTest $PingTest) })
+    }
+
+    $ready = @($alive | Where-Object { Test-McpLockReady $_ })
     if ($PinnedPort -ne 0) {
-        $hit = @($alive | Where-Object { [int]$_.port -eq $PinnedPort })
-        if ($hit.Count -gt 0) {
-            return New-McpTargetResult -Target $hit[0]
+        $ready = @($ready | Where-Object { [int]$_.port -eq $PinnedPort })
+        if ($ready.Count -eq 0) {
+            return New-McpTargetResult -Code 'creator.not_running' -Detail ([ordered]@{ pinnedPort = $PinnedPort }) -Message (
+                "This session is pinned to port $PinnedPort (MULIN_MCP_PORT or -Port), and no MuLiN Creator " +
+                'answers there. Ask the user to start Creator or fix the port, then retry this call.')
         }
-        return New-McpTargetResult -Code 'creator.not_running' -Detail ([ordered]@{ pinnedPort = $PinnedPort }) -Message (
-            "This session is pinned to port $PinnedPort (MULIN_MCP_PORT or -Port), and no MuLiN Creator " +
-            'answers there. Ask the user to start Creator or fix the port, then retry this call. ' +
-            'Do not work around it by other means.')
     }
-
-    if ($alive.Count -eq 0) {
+    if ($ready.Count -eq 1) {
+        $result = New-McpTargetResult -Target $ready[0]
+        $result.AutoAttached = $true
+        return $result
+    }
+    if ($ready.Count -eq 0) {
         return New-McpTargetResult -Code 'creator.not_running' -Message (
-            'No MuLiN Creator is running. Ask the user to start MuLiN Creator, then retry this same ' +
-            'call. Do not work around it by editing project files or using other tools.')
+            'No MuLiN Creator is running. Ask the user to start it, or use start_creator if starting ' +
+            'Creator fits the task, then retry this same call. Do not work around it by editing project ' +
+            'files or using other tools.')
     }
-
-    $currentAlive = $null
-    if ($null -ne $Current) {
-        $currentAlive = @($alive | Where-Object { Test-McpInstanceMatches $Current $_ }) | Select-Object -First 1
-    }
-    $currentPath = ''
-    if (($null -ne $Current) -and ($null -ne $Current.PSObject.Properties['projectPath'])) {
-        $currentPath = ConvertTo-ComparablePath $Current.projectPath
-    }
-
-    if (($ToolName -eq 'open_project') -or ($ToolName -eq 'create_project')) {
-        # Opening the same project in two windows is its own accident — go where it already is.
-        $wanted = ''
-        if (($ToolName -eq 'open_project') -and ($null -ne $ToolArgs) -and ($null -ne $ToolArgs.PSObject.Properties['path'])) {
-            $rawPath = [string]$ToolArgs.path
-            # Creator's lock projectPath is the project DIRECTORY (fileInfo.absolutePath() in
-            # MainWindow.cpp), but open_project receives the .mdp FILE inside it — compare the
-            # file's parent directory, or rule (1) never hits and every open_project falls
-            # through to the idle/ambiguous rules below.
-            if ($rawPath -match '\.mdp$') {
-                $wanted = ConvertTo-ComparablePath (Split-Path -Parent $rawPath)
-            } else {
-                $wanted = ConvertTo-ComparablePath $rawPath
-            }
-        }
-        if ($wanted -ne '') {
-            $already = @($alive | Where-Object { (ConvertTo-ComparablePath $_.projectPath) -eq $wanted })
-            if ($already.Count -gt 0) {
-                return New-McpTargetResult -Target $already[0]
-            }
-        }
-        if ($null -ne $currentAlive) {
-            return New-McpTargetResult -Target $currentAlive
-        }
-        $idle = @($alive | Where-Object { (ConvertTo-ComparablePath $_.projectPath) -eq '' })
-        if ($idle.Count -eq 1) {
-            return New-McpTargetResult -Target $idle[0]
-        }
-        if ($alive.Count -eq 1) {
-            return New-McpTargetResult -Target $alive[0]
-        }
-        return New-McpAmbiguousResult -Locks $Locks -PingTest $PingTest
-    }
-
-    if ($null -ne $currentAlive) {
-        return New-McpTargetResult -Target $currentAlive
-    }
-
-    if ($currentPath -ne '') {
-        $reopened = @($alive | Where-Object { (ConvertTo-ComparablePath $_.projectPath) -eq $currentPath })
-        if ($reopened.Count -eq 1) {
-            return New-McpTargetResult -Target $reopened[0]
-        }
-    }
-
-    if ($alive.Count -eq 1) {
-        $only = $alive[0]
-        $onlyPath = ConvertTo-ComparablePath $only.projectPath
-        if (($currentPath -eq '') -or ($onlyPath -eq '')) {
-            return New-McpTargetResult -Target $only
-        }
-        # The window this session worked on is gone and the only one left has another project
-        # open — sending an edit meant for one project into another is the accident (F-20).
-        $previous = [ordered]@{ port = [int]$Current.port; pid = [int]$Current.pid; projectPath = $Current.projectPath }
-        return New-McpTargetResult -Code 'creator.project_mismatch' -Message (
-            "The MuLiN Creator this session was working with (project '$($Current.projectPath)') is gone, " +
-            "and the only running Creator has a different project open ('$($only.projectPath)'). " +
-            'This call was not sent. Ask the user whether to reopen the original project or to continue ' +
-            'in that window, then call use_creator_instance with its port. Do not guess.') `
-            -Detail ([ordered]@{ previous = $previous; candidates = @(Get-McpInstanceCandidates -Locks $Locks -PingTest $PingTest) })
-    }
-
-    return New-McpAmbiguousResult -Locks $Locks -PingTest $PingTest
+    return New-McpTargetResult -Code 'creator.target_ambiguous' -Message (
+        'Several MuLiN Creator windows are running and this call cannot tell which one is meant. ' +
+        'If the user named a project, call attach_creator with it. Otherwise show the user the ' +
+        'candidates (project and port), ask which one to use, then call attach_creator. Do not guess.') `
+        -Detail ([ordered]@{ candidates = @(Get-McpInstanceCandidates -Locks $alive -PingTest $PingTest) })
 }
 
 function New-McpTargetResult
 {
-    param($Target = $null, [string]$Code = $null, [string]$Message = $null, $Detail = $null)
+    param($Target = $null, [string]$Code = $null, [string]$Message = $null, $Detail = $null, [array]$Gone = @())
 
     if ([string]::IsNullOrEmpty($Code)) {
         $Code = $null
         $Message = $null
     }
-    return [pscustomobject]@{ Target = $Target; Code = $Code; Message = $Message; Detail = $Detail }
+    return [pscustomobject]@{ Target = $Target; Code = $Code; Message = $Message; Detail = $Detail
+        AutoAttached = $false; Gone = @($Gone) }
 }
 
-function New-McpAmbiguousResult
+function New-McpWindowGoneResult
 {
-    param([array]$Locks, [Parameter(Mandatory)][scriptblock]$PingTest)
+    param([Parameter(Mandatory)]$Entry, [array]$Gone = @())
 
-    return New-McpTargetResult -Code 'creator.target_ambiguous' -Message (
-        'Several MuLiN Creator windows are running and this call cannot tell which one is meant. ' +
-        'Show the user the candidates (port and open project) and ask which one to use, then call ' +
-        'use_creator_instance with that port and retry. Do not guess.') `
-        -Detail ([ordered]@{ candidates = @(Get-McpInstanceCandidates -Locks $Locks -PingTest $PingTest) })
+    return New-McpTargetResult -Gone $Gone -Code 'creator.window_gone' -Message (
+        "The MuLiN Creator window this session attached (port $($Entry.port), project " +
+        "'$($Entry.projectPath)') is gone. This call was not sent. Do not move to another window on your " +
+        'own. If the user''s instruction still applies, attach_creator with the same project or ' +
+        'start_creator, then retry.') `
+        -Detail ([ordered]@{ port = [int]$Entry.port; pid = [int]$Entry.pid; projectPath = $Entry.projectPath })
+}
+
+function New-McpNotRespondingResult
+{
+    param([Parameter(Mandatory)]$Entry, [array]$Gone = @())
+
+    return New-McpTargetResult -Gone $Gone -Code 'creator.not_responding' -Message (
+        "The MuLiN Creator window this session attached (port $($Entry.port)) is still running but did " +
+        'not answer just now. This call was not sent, and the window stays attached. Retry the same ' +
+        'call in a moment.') `
+        -Detail ([ordered]@{ port = [int]$Entry.port; pid = [int]$Entry.pid; projectPath = $Entry.projectPath })
 }
 
 #endregion
@@ -482,15 +577,15 @@ function Get-McpServerInstructions
 {
     return (
         'Remote control for MuLiN Creator, a PLC ladder IDE. ' +
-        'Connection: this server always answers; the Creator window is found at call time. ' +
-        'Check the connection with list_creator_instances, never by guessing. ' +
-        'Never start MuLiN Creator yourself (no shell command, no launching the exe) — only the ' +
-        'user starts it. Never tell the user to reconnect /mcp or restart this session to fix a ' +
-        'connection problem; retry the same tool call instead. ' +
-        'creator.not_running: ask the user to start MuLiN Creator and stop; do not work around it ' +
-        'by editing files or using other tools; retry the same call once they say it is running. ' +
-        'creator.target_ambiguous or creator.project_mismatch: show the user the candidates, ask ' +
-        'which window or project to use, then call use_creator_instance with its port. ' +
+        'Connection: this session attaches Creator windows; with exactly one window running, the ' +
+        'first call attaches it. Check the connection with list_creator_instances, never by guessing. ' +
+        'To use a window the user named, call attach_creator with its project. Start Creator only ' +
+        'with start_creator, never with a shell command (the window would not be attached). ' +
+        'With two or more windows attached, every call needs "window" (project name, path, or port). ' +
+        'Never tell the user to reconnect /mcp or restart this session; retry the same call instead. ' +
+        'creator.not_running: ask the user to start Creator or use start_creator; do not work around ' +
+        'it by editing files or using other tools. ' +
+        'creator.target_ambiguous: use the project the user named, or show the candidates and ask. ' +
         'creator.connection_lost: the result is unknown; query the state before sending anything again. ' +
         'creator.tool_unsupported: that Creator version lacks the tool; tell the user. ' +
         'Editing: ladder edits go through the open editor''s undo stack, so a person can undo them ' +
@@ -621,7 +716,7 @@ function Test-McpPing
     remembers the answer for the rest of one call.
 .DESCRIPTION
     One tools/call can ping the same port more than once — Resolve-McpTarget's own alive
-    filter, then Get-McpInstanceCandidates again for a target_ambiguous/project_mismatch error
+    filter, then Get-McpInstanceCandidates again for a target_ambiguous error
     detail, then once more on a connection-refused retry — and each ping against a closed port
     costs about two seconds on Windows (see Test-McpProcessAlive). Memoizing means that cost is
     paid at most once per port for the request being handled.
@@ -659,12 +754,32 @@ function New-McpMemoizingPingTest
 
 <#
 .SYNOPSIS
-    Sends the UTF-8 bytes of a line received from the client as the HTTP body, unchanged.
+    The full path of an existing project file, or $null. A relative path is taken against the
+    session's working directory — Creator starts in its own folder and would read it from there.
+#>
+function Resolve-McpProjectArgument
+{
+    param([Parameter(Mandatory)][string]$Project, [Parameter(Mandatory)][string]$BaseDirectory)
+
+    $full = $Project
+    if (-not [IO.Path]::IsPathRooted($full)) {
+        $full = Join-Path $BaseDirectory $full
+    }
+    $full = [IO.Path]::GetFullPath($full)
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+        return $null
+    }
+    return $full
+}
+
+<#
+.SYNOPSIS
+    Sends the given UTF-8 bytes as the HTTP body.
 .DESCRIPTION
-    Does not rebuild the body — it just forwards the bytes it received. Sends only the
-    authentication (Authorization) and Content-Type headers — since protocol negotiation
-    happens directly between the client and Creator through the body, the bridge does not
-    fake a negotiation it is not part of via headers.
+    The body is the line received from the client, unchanged unless the bridge removed its own
+    "window" argument from it. Besides Authorization and Content-Type it sends the session
+    headers (-Headers, from New-McpSessionHeaders) — Creator uses them only to show who is
+    connected in its status bar, never to route.
 #>
 function Send-McpBody
 {
@@ -673,7 +788,8 @@ function Send-McpBody
         [Parameter(Mandatory)][string]$Url,
         [Parameter(Mandatory)][string]$Token,
         [Parameter(Mandatory)][byte[]]$BodyBytes,
-        [int]$TimeoutMilliseconds = 0
+        [int]$TimeoutMilliseconds = 0,
+        [System.Collections.IDictionary]$Headers = $null
     )
 
     $content = New-Object System.Net.Http.ByteArrayContent(, $BodyBytes)
@@ -682,6 +798,11 @@ function Send-McpBody
     $request = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post, $Url)
     $request.Content = $content
     $request.Headers.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $Token)
+    if ($null -ne $Headers) {
+        foreach ($name in $Headers.Keys) {
+            [void]$request.Headers.TryAddWithoutValidation([string]$name, [string]$Headers[$name])
+        }
+    }
 
     <#
         -TimeoutMilliseconds is 0 (no timeout) by default — the caller also sets HttpClient.Timeout
@@ -895,9 +1016,8 @@ function New-McpToolErrorJson
 
 <#
 .SYNOPSIS
-    The tool definitions for list_creator_instances and use_creator_instance, in the same
-    shape Creator's own tools/list entries use (name/description/inputSchema). New-
-    McpToolsListJson appends these to the bundled catalog.
+    The bridge's own tool definitions, in the same shape Creator's tools/list entries use
+    (name/description/inputSchema). New-McpToolsListJson appends these to the bundled catalog.
 #>
 function Get-McpBridgeExtraTools
 {
@@ -905,12 +1025,13 @@ function Get-McpBridgeExtraTools
         [ordered]@{
             name        = 'list_creator_instances'
             description = 'Shows how this session is connected to MuLiN Creator: the plugin ' +
-                'version, the Creator version its tool list was taken from, the current target ' +
-                'window, and every Creator window found (port, pid, open project, version, whether ' +
-                'it answers). Use it whenever the connection is in doubt instead of guessing. A ' +
-                'window stuck behind a dialog still appears (often with an empty projectPath) and ' +
-                'can be targeted with use_creator_instance so list_dialogs / click_dialog_button ' +
-                'can close it.'
+                'version, the Creator version its tool list was taken from, the windows this ' +
+                'session has attached, and every Creator window found (port, pid, open project and ' +
+                'its title, version, whether it has finished starting, whether it answers). Use it ' +
+                'whenever the connection is in doubt instead of guessing. A window stuck behind a ' +
+                'dialog still appears and can be attached so list_dialogs / click_dialog_button can ' +
+                'close it. catalogMatch is false for a window whose version differs from the one the ' +
+                'tool list was taken from — some tools may then be missing or unsupported.'
             inputSchema = [ordered]@{
                 type                 = 'object'
                 properties           = [ordered]@{}
@@ -918,22 +1039,51 @@ function Get-McpBridgeExtraTools
             }
         },
         [ordered]@{
-            name        = 'use_creator_instance'
-            description = 'Makes the Creator window listening on the given port the target of ' +
-                'this session, without restarting it. Call it after the user picks a window in ' +
-                'answer to creator.target_ambiguous or creator.project_mismatch, or to reach a ' +
-                'window found with list_creator_instances. Rejects a port with no lock file or no ' +
-                'ping answer.'
+            name        = 'attach_creator'
+            description = 'Attaches a running MuLiN Creator window to this session. Give the ' +
+                'project the user named (its name or path), or the pid or port of a window found ' +
+                'with list_creator_instances; every clue given must match, and exactly one window ' +
+                'must match. A session can attach several windows (for example to copy from one ' +
+                'project into another); once two or more are attached, every tool call must say ' +
+                'which one with the "window" argument. Other sessions may use the same window at ' +
+                'the same time. The result carries a warning when the window''s Creator version ' +
+                'differs from the one this plugin''s tool list was taken from.'
             inputSchema = [ordered]@{
                 type                 = 'object'
                 properties           = [ordered]@{
-                    port = [ordered]@{
-                        type        = 'integer'
-                        description = 'The port from list_creator_instances (or from the ' +
-                            'candidates listed in a creator.target_ambiguous error) to pin to.'
-                    }
+                    project   = [ordered]@{ type = 'string'; description = 'Project name or project path (.mdp file or its folder) open in the window.' }
+                    pid       = [ordered]@{ type = 'integer'; description = 'Process id of the window.' }
+                    port      = [ordered]@{ type = 'integer'; description = 'Port of the window, from list_creator_instances.' }
                 }
-                required             = @('port')
+                additionalProperties = $false
+            }
+        },
+        [ordered]@{
+            name        = 'start_creator'
+            description = 'Starts a new MuLiN Creator window (optionally opening a project), waits ' +
+                'until it has finished starting, and attaches it to this session. Use it when the ' +
+                'task calls for a Creator of its own; this is the only way to start Creator. The ' +
+                'result lists dialogs already open in the new window (for example a recovery ' +
+                'prompt) — handle them with list_dialogs / click_dialog_button. Close the window ' +
+                'with close_creator when done. The result carries a warning when the window''s ' +
+                'Creator version differs from the one this plugin''s tool list was taken from.'
+            inputSchema = [ordered]@{
+                type                 = 'object'
+                properties           = [ordered]@{
+                    project = [ordered]@{ type = 'string'; description = 'Path of a .mdp project file to open in the new window.' }
+                }
+                additionalProperties = $false
+            }
+        },
+        [ordered]@{
+            name        = 'detach_creator'
+            description = 'Lets go of a Creator window this session attached. The window stays open. ' +
+                'Use close_creator to close a window instead.'
+            inputSchema = [ordered]@{
+                type                 = 'object'
+                properties           = [ordered]@{
+                    window = [ordered]@{ type = 'string'; description = 'Project name, project path, or port of the attached window. May be omitted when only one window is attached.' }
+                }
                 additionalProperties = $false
             }
         }
@@ -942,69 +1092,279 @@ function Get-McpBridgeExtraTools
 
 <#
 .SYNOPSIS
+    A warning when a Creator window is not the version this plugin's tool list was taken from, or $null.
+.DESCRIPTION
+    The bridge answers tools/list from the bundled catalog, not from the window. When the versions
+    differ, tools added after the catalog's Creator are not offered and tools since removed answer
+    creator.tool_unsupported — nothing else would tell the caller. Either version unknown: no warning.
+#>
+function Get-McpCatalogMismatch
+{
+    param([string]$CreatorVersion = '', [string]$CatalogVersion = '')
+
+    if ([string]::IsNullOrWhiteSpace($CreatorVersion) -or [string]::IsNullOrWhiteSpace($CatalogVersion) -or
+            ($CreatorVersion -eq $CatalogVersion)) {
+        return $null
+    }
+    return [ordered]@{
+        code                  = 'catalog.version_mismatch'
+        message               = ("This plugin's tool list was taken from MuLiN Creator $CatalogVersion, but this window is " +
+                                 "$CreatorVersion. Tools added since are not offered, and tools since removed answer " +
+                                 'creator.tool_unsupported. If a tool the user expects is missing, tell them; a plugin ' +
+                                 'version that matches their Creator resolves it.')
+        creatorVersion        = $CreatorVersion
+        catalogCreatorVersion = $CatalogVersion
+    }
+}
+
+<#
+.SYNOPSIS
     Implements list_creator_instances as a pure function of the lock files, a ping callback,
-    and the session's current target (if any) — kept separate from I/O so it can be tested
-    without a real lock directory or HTTP.
+    and the windows this session has attached.
 #>
 function Invoke-McpListCreatorInstancesTool
 {
-    param([array]$Locks, [Parameter(Mandatory)][scriptblock]$PingTest, $Current,
+    param([array]$Locks, [Parameter(Mandatory)][scriptblock]$PingTest, [array]$Attached = @(),
           [string]$PluginVersion = '', [string]$CatalogVersion = '')
 
-    $instances = @(Get-McpInstanceCandidates -Locks $Locks -PingTest $PingTest | ForEach-Object {
+    $instances = @(Get-McpInstanceCandidates -Locks $Locks -PingTest $PingTest -Attached $Attached | ForEach-Object {
         [ordered]@{
-            port        = $_.port
-            pid         = $_.pid
-            projectPath = $_.projectPath
-            version     = $_.version
-            alive       = $_.alive
-            current     = (Test-McpInstanceMatches $Current $_)
+            port              = $_.port
+            pid               = $_.pid
+            projectPath       = $_.projectPath
+            title             = $_.title
+            version           = $_.version
+            catalogMatch      = ($null -eq (Get-McpCatalogMismatch -CreatorVersion $_.version -CatalogVersion $CatalogVersion))
+            ready             = $_.ready
+            alive             = $_.alive
+            attachedBySession = $_.attachedBySession
         }
     })
-    $currentValue = $null
-    if ($null -ne $Current) {
-        $currentValue = [ordered]@{ port = [int]$Current.port; pid = [int]$Current.pid; projectPath = $Current.projectPath }
-    }
+    $attachedValue = @(@($Attached) | ForEach-Object {
+        [ordered]@{ port = [int]$_.port; pid = [int]$_.pid; projectPath = $_.projectPath; title = $_.title }
+    })
     return [ordered]@{
         pluginVersion         = $PluginVersion
         catalogCreatorVersion = $CatalogVersion
-        current               = $currentValue
+        attached              = $attachedValue
         instances             = $instances
     }
 }
 
 <#
 .SYNOPSIS
-    Implements use_creator_instance — validates that Port has a lock file and answers a
-    ping. Does not touch $instance itself; the caller updates the pin on success.
+    Implements attach_creator's choice — the one answering window that matches every clue given.
 .OUTPUTS
-    A pscustomobject with Ok, and either Instance (the chosen lock) or Message (why it was
-    refused).
+    {Ok; Instance; Code; Message; Detail}
 #>
-function Invoke-McpUseCreatorInstanceTool
+function Invoke-McpAttachCreatorTool
 {
-    param([array]$Locks, [Parameter(Mandatory)][scriptblock]$PingTest, [int]$Port)
+    param([array]$Locks, [Parameter(Mandatory)][scriptblock]$PingTest,
+          [string]$Project = '', [int]$ProcessId = 0, [int]$Port = 0)
 
-    $matching = @($Locks | Where-Object { [int]$_.port -eq $Port })
-    if ($matching.Count -eq 0) {
-        return [pscustomobject]@{
-            Ok      = $false
-            Message = "No lock file for port $Port — check whether a MuLiN Creator is " +
-                'running on that port (list_creator_instances shows every port this bridge ' +
-                'can detect).'
-        }
+    if ([string]::IsNullOrWhiteSpace($Project) -and ($ProcessId -eq 0) -and ($Port -eq 0)) {
+        return [pscustomobject]@{ Ok = $false; Instance = $null; Code = 'params.invalid'; Detail = $null
+            Message = 'attach_creator needs at least one of "project", "pid", or "port".' }
     }
 
-    $candidate = $matching[0]
-    if (-not (& $PingTest $candidate)) {
-        return [pscustomobject]@{
-            Ok      = $false
-            Message = "Port $Port is not responding to a ping — the window may have " +
-                'closed. Call list_creator_instances again to see current candidates.'
-        }
+    $matching = @($Locks | Where-Object { & $PingTest $_ })
+    if ($Port -ne 0) {
+        $matching = @($matching | Where-Object { [int]$_.port -eq $Port })
+    }
+    if ($ProcessId -ne 0) {
+        $matching = @($matching | Where-Object { [int]$_.pid -eq $ProcessId })
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Project)) {
+        # Only the path and title steps — a project is never a port number.
+        $byProject = @(Select-McpLocksByTarget -Locks $matching -Target $Project)
+        $matching = @($byProject | Where-Object { -not (([string]$Project).Trim() -match '^\d+$' -and [string]$_.port -eq ([string]$Project).Trim()) })
     }
 
-    return [pscustomobject]@{ Ok = $true; Instance = $candidate }
+    if ($matching.Count -eq 1) {
+        return [pscustomobject]@{ Ok = $true; Instance = $matching[0]; Code = $null; Message = $null; Detail = $null }
+    }
+    $candidates = @(Get-McpInstanceCandidates -Locks $Locks -PingTest $PingTest)
+    if ($matching.Count -gt 1) {
+        return [pscustomobject]@{ Ok = $false; Instance = $null; Code = 'creator.target_ambiguous'
+            Message = 'More than one MuLiN Creator window matches. Add the port to choose one, or ask the user which one.'
+            Detail = [ordered]@{ candidates = @(Get-McpInstanceCandidates -Locks $matching -PingTest $PingTest) } }
+    }
+    return [pscustomobject]@{ Ok = $false; Instance = $null; Code = 'creator.instance_not_found'
+        Message = 'No answering MuLiN Creator window matches. Check the candidates; if the window the user means is not running, ask them or use start_creator.'
+        Detail = [ordered]@{ candidates = $candidates } }
+}
+
+#endregion
+
+#region Starting Creator
+
+<#
+.SYNOPSIS
+    The MuLiN Creator executable start_creator launches, or $null.
+.DESCRIPTION
+    In order: MULIN_CREATOR_EXE (a developer pointing at their own build), the folder the
+    current installer records, then the folder the older InstallShield installer recorded.
+    Candidates whose file does not exist are skipped. -RegistryReader is param($key, $name) and
+    returns the value or $null — the tests replace it.
+#>
+function Get-McpCreatorExecutablePath
+{
+    param([scriptblock]$RegistryReader = {
+        param($key, $name)
+        try {
+            return (Get-ItemProperty -LiteralPath $key -Name $name -ErrorAction Stop).$name
+        } catch {
+            return $null
+        }
+    })
+
+    $candidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($env:MULIN_CREATOR_EXE)) {
+        $candidates += $env:MULIN_CREATOR_EXE
+    }
+    $sources = @(
+        @('HKLM:\SOFTWARE\MXOn Corporation\MuLiN Creator', 'InstallFolder'),
+        @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\InstallShield_{BA57CF96-D14A-4425-9EBA-0CB90D37C0CC}', 'InstallLocation')
+    )
+    foreach ($source in $sources) {
+        $folder = & $RegistryReader $source[0] $source[1]
+        if (-not [string]::IsNullOrWhiteSpace([string]$folder)) {
+            $candidates += (Join-Path ([string]$folder).TrimEnd('\') 'MuLiN Creator.exe')
+        }
+    }
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
+<#
+.SYNOPSIS
+    Waits until the lock file of a process says ready (or has no "ready" field — an older
+    Creator), polling every 250 ms.
+.OUTPUTS
+    {Lock (the last lock seen for that pid, or $null); TimedOut}
+#>
+function Wait-McpLockReady
+{
+    param([Parameter(Mandatory)][string]$LockDirectory, [Parameter(Mandatory)][int]$ProcessId,
+          [int]$TimeoutSeconds = 120, [switch]$RequireProject)
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $lock = $null
+    while ($true) {
+        $lock = @(Get-McpLockInfos -LockDirectory $LockDirectory | Where-Object { [int]$_.pid -eq $ProcessId }) | Select-Object -First 1
+        $hasProject = ($null -ne $lock) -and ((Get-McpLockField $lock 'projectPath') -ne '')
+        if (($null -ne $lock) -and (Test-McpLockReady $lock) -and ($hasProject -or -not $RequireProject)) {
+            return [pscustomobject]@{ Lock = $lock; TimedOut = $false }
+        }
+        if ((Get-Date) -ge $deadline) {
+            return [pscustomobject]@{ Lock = $lock; TimedOut = $true }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+#endregion
+
+#region Session identity
+
+<#
+.SYNOPSIS
+    Who this session is, for Creator's status bar — made once per bridge
+    process, which is once per client session.
+#>
+function New-McpSessionIdentity
+{
+    $startedAt = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [Globalization.CultureInfo]::InvariantCulture)
+    return [pscustomobject]@{
+        SessionId       = [guid]::NewGuid().ToString()
+        BridgePid       = $PID
+        BridgeStartedAt = $startedAt
+        Cwd             = (Get-Location).ProviderPath
+    }
+}
+
+<#
+.SYNOPSIS
+    The session headers sent with every request to Creator. Client name, client version and the
+    working folder are percent-encoded UTF-8 — header values are ASCII.
+#>
+function New-McpSessionHeaders
+{
+    param([Parameter(Mandatory)]$Identity, [string]$ClientName = '', [string]$ClientVersion = '')
+
+    return [ordered]@{
+        'X-Mulin-Session' = [string]$Identity.SessionId
+        'X-Mulin-Client'  = [Uri]::EscapeDataString($ClientName) + '/' + [Uri]::EscapeDataString($ClientVersion)
+        'X-Mulin-Bridge'  = "$($Identity.BridgePid);$($Identity.BridgeStartedAt)"
+        'X-Mulin-Cwd'     = [Uri]::EscapeDataString([string]$Identity.Cwd)
+    }
+}
+
+<#
+.SYNOPSIS
+    Takes the bridge's own "window" argument out of a parsed tools/call. Creator never sees it.
+.OUTPUTS
+    {Window (string, '' when absent); BodyBytes (the rebuilt body, or $null when unchanged)}.
+    The body is rebuilt only when the argument was there, so every other call is forwarded
+    byte for byte.
+#>
+function Remove-McpWindowArgument
+{
+    param([Parameter(Mandatory)]$Parsed)
+
+    $params = $null
+    if ($null -ne $Parsed.PSObject.Properties['params']) {
+        $params = $Parsed.params
+    }
+    if (($null -eq $params) -or ($null -eq $params.PSObject.Properties['arguments']) -or ($null -eq $params.arguments)) {
+        return [pscustomobject]@{ Window = ''; BodyBytes = $null }
+    }
+    $arguments = $params.arguments
+    if ($null -eq $arguments.PSObject.Properties['window']) {
+        return [pscustomobject]@{ Window = ''; BodyBytes = $null }
+    }
+    $window = [string]$arguments.window
+    $arguments.PSObject.Properties.Remove('window')
+    $json = $Parsed | ConvertTo-Json -Depth 100 -Compress
+    return [pscustomobject]@{ Window = $window; BodyBytes = [Text.Encoding]::UTF8.GetBytes($json) }
+}
+
+<#
+.SYNOPSIS
+    Whether a tools/call response line is a successful tool result.
+#>
+function Test-McpToolResultOk
+{
+    param([string]$Line)
+
+    if ([string]::IsNullOrEmpty($Line)) {
+        return $false
+    }
+    return [regex]::IsMatch($Line, '"isError"\s*:\s*false') -and -not [regex]::IsMatch($Line, '^\s*\{[^{]*"error"\s*:')
+}
+
+<#
+.SYNOPSIS
+    Sends one of Creator's own session methods (mulin/detach) — best effort,
+    with a short timeout, never throwing.
+#>
+function Send-McpSessionMethod
+{
+    param([Parameter(Mandatory)][System.Net.Http.HttpClient]$HttpClient, [Parameter(Mandatory)]$Lock,
+          [Parameter(Mandatory)][string]$Method, [System.Collections.IDictionary]$Headers)
+
+    try {
+        $body = [Text.Encoding]::UTF8.GetBytes('{"jsonrpc":"2.0","id":0,"method":"' + $Method + '"}')
+        Send-McpBody -HttpClient $HttpClient -Url $Lock.mcpUrl -Token $Lock.token -BodyBytes $body `
+            -TimeoutMilliseconds 2000 -Headers $Headers | Out-Null
+        return $true
+    } catch {
+        return $false
+    }
 }
 
 #endregion
@@ -1090,7 +1450,7 @@ function Invoke-McpDoctor
         Write-Host '   None'
     } else {
         foreach ($lock in $locks) {
-            Write-Host "   port $($lock.port) - pid $($lock.pid) - project '$($lock.projectPath)' - version $($lock.version) - started $($lock.startedAt)"
+            Write-Host "   port $($lock.port) - pid $($lock.pid) - project '$(Get-McpLockField $lock 'title')' at '$($lock.projectPath)' - ready $(Test-McpLockReady $lock) - version $($lock.version) - started $($lock.startedAt)"
         }
     }
     Write-Host ''
@@ -1147,8 +1507,8 @@ function Invoke-McpDoctor
         }
         return $false
     }
-    $selection = Resolve-McpTarget -Locks $locks -PingTest $pingTest -Current $null `
-        -ToolName 'get_creator_status' -PinnedPort $preferredPort
+    $selection = Resolve-McpTarget -Locks $locks -PingTest $pingTest -Attached @() -AutoAttachAvailable $true `
+        -PinnedPort $preferredPort
 
     Write-Host '5. Target resolution' -ForegroundColor Yellow
     if ($null -ne $selection.Target) {
@@ -1165,7 +1525,7 @@ function Invoke-McpDoctor
     } elseif ($selection.Code -eq 'creator.not_running') {
         Write-Host '   Start MuLiN Creator. The session does not need to be restarted — the next tool call connects.'
     } else {
-        Write-Host '   Several windows — the AI asks which one to use. To fix one for good, set MULIN_MCP_PORT.'
+        Write-Host '   Several windows — tell the AI which project to use; it attaches that window.'
     }
 }
 
@@ -1226,8 +1586,16 @@ function Start-McpBridgeLoop
         $errWriter.WriteLine($catalog.Error)
     }
 
-    # The session's current target — the last Creator a tools/call succeeded against.
-    $current = $null
+    <#
+        Session state. $attached holds the windows this session attached ({port, pid,
+        projectPath, title}); there is no implicit "current" window (design D4). Automatic
+        attaching is allowed only until the session first holds a window.
+    #>
+    $identity = New-McpSessionIdentity
+    $clientName = ''
+    $clientVersion = ''
+    $attached = @()
+    $autoAttachAvailable = $true
 
     while ($null -ne ($line = $reader.ReadLine())) {
         if ([string]::IsNullOrWhiteSpace($line)) {
@@ -1238,12 +1606,11 @@ function Start-McpBridgeLoop
         $requestId = $null
         try {
             # A fresh memoizing ping callback for this line only — never carried over to the
-            # next one (see New-McpMemoizingPingTest). All of list_creator_instances,
-            # use_creator_instance, and the tools/call resolution below share this single
-            # instance, so a port already found dead or alive earlier in this same call is not
-            # pinged again.
+            # next one (see New-McpMemoizingPingTest).
             $pingHarness = New-McpMemoizingPingTest -HttpClient $httpClient
             $pingTest = $pingHarness.Test
+            $processAliveTest = { param($processId) Test-McpProcessAlive -ProcessId $processId }
+            $sessionHeaders = New-McpSessionHeaders -Identity $identity -ClientName $clientName -ClientVersion $clientVersion
 
             $parsed = $null
             try {
@@ -1271,21 +1638,22 @@ function Start-McpBridgeLoop
             }
 
             # Notifications carry no id and get no answer. Only a cancellation is worth passing
-            # on, and only to a Creator this session is already talking to.
+            # on — to every window this session holds, since the bridge does not track which
+            # one a request id went to. A window that does not know the id ignores it.
             if (-not $hasId) {
-                if (($rpcMethod -eq 'notifications/cancelled') -and ($null -ne $current) -and
-                    (Test-McpProcessAlive -ProcessId ([int]$current.pid))) {
-                    try {
-                        <#
-                            A short timeout, not the infinite one this bridge otherwise uses —
-                            nothing is waiting on this send's result (a notification gets no
-                            response either way), so a Creator that has hung must not be allowed
-                            to block the next line read from stdin forever.
-                        #>
-                        Send-McpBody -HttpClient $httpClient -Url $current.mcpUrl -Token $current.token `
-                            -BodyBytes ([Text.Encoding]::UTF8.GetBytes($line)) -TimeoutMilliseconds 2000 | Out-Null
-                    } catch {
-                        # Best effort — the call it cancels reports its own outcome.
+                if ($rpcMethod -eq 'notifications/cancelled') {
+                    foreach ($entry in $attached) {
+                        $lock = @(Get-McpLockInfos -LockDirectory $lockDirectory | Where-Object { Test-McpInstanceMatches $entry $_ }) | Select-Object -First 1
+                        if (($null -eq $lock) -or -not (Test-McpProcessAlive -ProcessId ([int]$lock.pid))) {
+                            continue
+                        }
+                        try {
+                            # A short timeout — nothing waits on a notification's result.
+                            Send-McpBody -HttpClient $httpClient -Url $lock.mcpUrl -Token $lock.token `
+                                -BodyBytes ([Text.Encoding]::UTF8.GetBytes($line)) -TimeoutMilliseconds 2000 -Headers $sessionHeaders | Out-Null
+                        } catch {
+                            # Best effort — the call it cancels reports its own outcome.
+                        }
                     }
                 }
                 continue
@@ -1295,6 +1663,14 @@ function Start-McpBridgeLoop
                 $requested = ''
                 if (($null -ne $params) -and ($null -ne $params.PSObject.Properties['protocolVersion'])) {
                     $requested = [string]$params.protocolVersion
+                }
+                if (($null -ne $params) -and ($null -ne $params.PSObject.Properties['clientInfo']) -and ($null -ne $params.clientInfo)) {
+                    if ($null -ne $params.clientInfo.PSObject.Properties['name']) {
+                        $clientName = [string]$params.clientInfo.name
+                    }
+                    if ($null -ne $params.clientInfo.PSObject.Properties['version']) {
+                        $clientVersion = [string]$params.clientInfo.version
+                    }
                 }
                 $writer.WriteLine((New-McpInitializeJson -Id $requestId -RequestedVersion $requested -PluginVersion $pluginVersion))
                 continue
@@ -1325,47 +1701,167 @@ function Start-McpBridgeLoop
 
             if ($toolName -eq 'list_creator_instances') {
                 $value = Invoke-McpListCreatorInstancesTool -Locks @(Get-McpLockInfos -LockDirectory $lockDirectory) `
-                    -PingTest $pingTest -Current $current -PluginVersion $pluginVersion -CatalogVersion $catalog.CreatorVersion
+                    -PingTest $pingTest -Attached $attached -PluginVersion $pluginVersion -CatalogVersion $catalog.CreatorVersion
                 $writer.WriteLine((New-McpToolResultJson -Id $requestId -Value $value))
                 continue
             }
 
-            if ($toolName -eq 'use_creator_instance') {
+            if ($toolName -eq 'attach_creator') {
+                $projectArg = ''
+                $pidArg = 0
                 $portArg = 0
-                $havePort = $false
-                if (($null -ne $toolArgs) -and ($null -ne $toolArgs.PSObject.Properties['port'])) {
-                    $havePort = [int]::TryParse([string]$toolArgs.port, [ref]$portArg)
+                if ($null -ne $toolArgs) {
+                    if ($null -ne $toolArgs.PSObject.Properties['project']) {
+                        $projectArg = [string]$toolArgs.project
+                    }
+                    if ($null -ne $toolArgs.PSObject.Properties['pid']) {
+                        [void][int]::TryParse([string]$toolArgs.pid, [ref]$pidArg)
+                    }
+                    if ($null -ne $toolArgs.PSObject.Properties['port']) {
+                        [void][int]::TryParse([string]$toolArgs.port, [ref]$portArg)
+                    }
                 }
 
-                if (-not $havePort) {
-                    if ($hasId) {
-                        $writer.WriteLine((New-McpToolErrorJson -Id $requestId -Code 'params.invalid' `
-                            -Message 'use_creator_instance requires an integer "port" argument — see list_creator_instances for the ports currently available.'))
-                    }
+                $outcome = Invoke-McpAttachCreatorTool -Locks @(Get-McpLockInfos -LockDirectory $lockDirectory) `
+                    -PingTest $pingTest -Project $projectArg -ProcessId $pidArg -Port $portArg
+                if (-not $outcome.Ok) {
+                    $writer.WriteLine((New-McpToolErrorJson -Id $requestId -Code $outcome.Code -Message $outcome.Message -Detail $outcome.Detail))
                     continue
                 }
-
-                $outcome = Invoke-McpUseCreatorInstanceTool -Locks @(Get-McpLockInfos -LockDirectory $lockDirectory) `
-                    -PingTest $pingTest -Port $portArg
-                if ($outcome.Ok) {
-                    $current = $outcome.Instance
-                    if ($pinnedPort -ne 0) {
-                        # A pin (-Port/MULIN_MCP_PORT) otherwise makes Resolve-McpTarget ignore
-                        # $Current entirely, so use_creator_instance would silently do nothing —
-                        # an explicit user choice made through this tool overrides the env/-Port
-                        # pin for the rest of this session.
-                        $pinnedPort = [int]$current.port
-                    }
-                    $writer.WriteLine((New-McpToolResultJson -Id $requestId -Value ([ordered]@{
-                        current = [ordered]@{ port = [int]$current.port; pid = [int]$current.pid; projectPath = $current.projectPath }
-                    })))
-                } else {
-                    $writer.WriteLine((New-McpToolErrorJson -Id $requestId -Code 'creator.instance_not_found' -Message $outcome.Message))
+                $instance = $outcome.Instance
+                if (@($attached | Where-Object { Test-McpInstanceMatches $_ $instance }).Count -eq 0) {
+                    $attached += [pscustomobject]@{ port = [int]$instance.port; pid = [int]$instance.pid
+                        projectPath = (Get-McpLockField $instance 'projectPath'); title = (Get-McpLockField $instance 'title') }
                 }
+                $autoAttachAvailable = $false
+                $value = Invoke-McpListCreatorInstancesTool -Locks @() -PingTest $pingTest -Attached $attached `
+                    -PluginVersion $pluginVersion -CatalogVersion $catalog.CreatorVersion
+                $answer = [ordered]@{ attached = $value.attached }
+                $mismatch = Get-McpCatalogMismatch -CreatorVersion (Get-McpLockField $instance 'version') -CatalogVersion $catalog.CreatorVersion
+                if ($null -ne $mismatch) {
+                    $answer['warning'] = $mismatch
+                }
+                $writer.WriteLine((New-McpToolResultJson -Id $requestId -Value $answer))
                 continue
             }
 
-            $bodyBytes = [Text.Encoding]::UTF8.GetBytes($line)
+            if ($toolName -eq 'start_creator') {
+                # A session that asked for its own window never falls back to someone else's, even
+                # when starting fails.
+                $autoAttachAvailable = $false
+                $projectArg = ''
+                if (($null -ne $toolArgs) -and ($null -ne $toolArgs.PSObject.Properties['project'])) {
+                    $projectArg = [string]$toolArgs.project
+                }
+                if ($projectArg -ne '') {
+                    $fullProject = Resolve-McpProjectArgument -Project $projectArg -BaseDirectory (Get-Location).ProviderPath
+                    if ($null -eq $fullProject) {
+                        $writer.WriteLine((New-McpToolErrorJson -Id $requestId -Code 'project.file_not_found' -Message (
+                            "No project file at '$projectArg'. Give the path of an existing .mdp file, or omit project.")))
+                        continue
+                    }
+                    $projectArg = $fullProject
+                }
+                $exePath = Get-McpCreatorExecutablePath
+                if ($null -eq $exePath) {
+                    $writer.WriteLine((New-McpToolErrorJson -Id $requestId -Code 'creator.executable_not_found' -Message (
+                        'MuLiN Creator does not seem to be installed on this PC, so it cannot be started. Tell the user.')))
+                    continue
+                }
+                $startArgs = @{ FilePath = $exePath; WorkingDirectory = (Split-Path -Parent $exePath); PassThru = $true }
+                if ($projectArg -ne '') {
+                    $startArgs.ArgumentList = '"' + $projectArg + '"'
+                }
+                $process = Start-Process @startArgs
+                $waited = Wait-McpLockReady -LockDirectory $lockDirectory -ProcessId $process.Id -TimeoutSeconds 120
+                if (($null -eq $waited.Lock) -or $waited.TimedOut) {
+                    $writer.WriteLine((New-McpToolErrorJson -Id $requestId -Code 'creator.start_timeout' -Message (
+                        "MuLiN Creator was started (pid $($process.Id)) but did not finish starting within 120 seconds. " +
+                        'It was left running. Check list_creator_instances, and tell the user if it does not appear.') `
+                        -Detail ([ordered]@{ pid = [int]$process.Id })))
+                    continue
+                }
+                $lock = $waited.Lock
+                if ($projectArg -ne '') {
+                    <#
+                        "ready" means the main window is up; Creator opens the project given on its
+                        command line a moment later. Wait for it to show in the lock, so the result
+                        names the project — but not for long: a startup dialog (a recovery prompt)
+                        can hold the opening until the user answers, and the dialogs are reported below.
+                    #>
+                    $withProject = Wait-McpLockReady -LockDirectory $lockDirectory -ProcessId $process.Id -TimeoutSeconds 15 -RequireProject
+                    if ($null -ne $withProject.Lock) {
+                        $lock = $withProject.Lock
+                    }
+                }
+                $attached += [pscustomobject]@{ port = [int]$lock.port; pid = [int]$lock.pid
+                    projectPath = (Get-McpLockField $lock 'projectPath'); title = (Get-McpLockField $lock 'title') }
+
+                # Dialogs already open in the new window (a recovery prompt, a crash notice) —
+                # reported, not answered: they are the user's decisions.
+                $dialogs = $null
+                try {
+                    $dialogBody = [Text.Encoding]::UTF8.GetBytes('{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"list_dialogs","arguments":{}}}')
+                    $dialogResult = Send-McpBody -HttpClient $httpClient -Url $lock.mcpUrl -Token $lock.token `
+                        -BodyBytes $dialogBody -TimeoutMilliseconds 10000 -Headers $sessionHeaders
+                    $dialogParsed = [Text.Encoding]::UTF8.GetString($dialogResult.Bytes) | ConvertFrom-Json
+                    if (($null -ne $dialogParsed.PSObject.Properties['result']) -and ($null -ne $dialogParsed.result.PSObject.Properties['structuredContent'])) {
+                        $dialogs = $dialogParsed.result.structuredContent
+                    }
+                } catch {
+                    $dialogs = $null
+                }
+                $answer = [ordered]@{
+                    port        = [int]$lock.port
+                    pid         = [int]$lock.pid
+                    projectPath = Get-McpLockField $lock 'projectPath'
+                    title       = Get-McpLockField $lock 'title'
+                    dialogs     = $dialogs
+                }
+                $mismatch = Get-McpCatalogMismatch -CreatorVersion (Get-McpLockField $lock 'version') -CatalogVersion $catalog.CreatorVersion
+                if ($null -ne $mismatch) {
+                    $answer['warning'] = $mismatch
+                }
+                $writer.WriteLine((New-McpToolResultJson -Id $requestId -Value $answer))
+                continue
+            }
+
+            if ($toolName -eq 'detach_creator') {
+                $windowArg = ''
+                if (($null -ne $toolArgs) -and ($null -ne $toolArgs.PSObject.Properties['window'])) {
+                    $windowArg = [string]$toolArgs.window
+                }
+                $chosen = @()
+                if ([string]::IsNullOrWhiteSpace($windowArg)) {
+                    if (@($attached).Count -eq 1) {
+                        $chosen = @($attached)
+                    }
+                } else {
+                    $chosen = @(Select-McpLocksByTarget -Locks $attached -Target $windowArg)
+                }
+                if ($chosen.Count -ne 1) {
+                    $writer.WriteLine((New-McpToolErrorJson -Id $requestId -Code 'creator.window_not_attached' -Message (
+                        'Name exactly one attached window with "window" (project name, project path, or port). ' +
+                        'list_creator_instances shows the attached windows.')))
+                    continue
+                }
+                $entry = $chosen[0]
+                $lock = @(Get-McpLockInfos -LockDirectory $lockDirectory | Where-Object { Test-McpInstanceMatches $entry $_ }) | Select-Object -First 1
+                if ($null -ne $lock) {
+                    [void](Send-McpSessionMethod -HttpClient $httpClient -Lock $lock -Method 'mulin/detach' -Headers $sessionHeaders)
+                }
+                $attached = @($attached | Where-Object { -not (Test-McpInstanceMatches $_ $entry) })
+                $autoAttachAvailable = $false
+                $writer.WriteLine((New-McpToolResultJson -Id $requestId -Value ([ordered]@{ detached = [ordered]@{ port = [int]$entry.port; pid = [int]$entry.pid } })))
+                continue
+            }
+
+            $strip = Remove-McpWindowArgument -Parsed $parsed
+            $windowArg = $strip.Window
+            $bodyBytes = $strip.BodyBytes
+            if ($null -eq $bodyBytes) {
+                $bodyBytes = [Text.Encoding]::UTF8.GetBytes($line)
+            }
             $resolution = $null
             $sendResult = $null
             $sendError = $null
@@ -1378,14 +1874,21 @@ function Start-McpBridgeLoop
             #>
             for ($attempt = 0; $attempt -lt 2; $attempt++) {
                 $resolution = Resolve-McpTarget -Locks @(Get-McpLockInfos -LockDirectory $lockDirectory) `
-                    -PingTest $pingTest -Current $current -ToolName $toolName -ToolArgs $toolArgs -PinnedPort $pinnedPort
+                    -PingTest $pingTest -Attached $attached -AutoAttachAvailable $autoAttachAvailable `
+                    -Target $windowArg -PinnedPort $pinnedPort -ProcessAliveTest $processAliveTest
+                if (($resolution.Code -eq 'creator.not_responding') -and ($attempt -eq 0)) {
+                    # The lock was probably read mid-rewrite — read it once more with a fresh ping.
+                    Start-Sleep -Milliseconds 200
+                    $pingHarness.Cache.Remove([int]$resolution.Detail.port)
+                    continue
+                }
                 if ($null -eq $resolution.Target) {
                     break
                 }
                 $sendError = $null
                 try {
                     $sendResult = Send-McpBody -HttpClient $httpClient -Url $resolution.Target.mcpUrl `
-                        -Token $resolution.Target.token -BodyBytes $bodyBytes
+                        -Token $resolution.Target.token -BodyBytes $bodyBytes -Headers $sessionHeaders
                 } catch {
                     $sendError = $_
                 }
@@ -1393,14 +1896,18 @@ function Start-McpBridgeLoop
                     break
                 }
                 # Connection refused — the port just failed, so it is not "alive" any more no
-                # matter what the memoized cache says from a moment ago. Force it false so the
-                # re-resolve above does not just replay the stale answer and pick it again.
+                # matter what the memoized cache says from a moment ago.
                 $pingHarness.Cache[[int]$resolution.Target.port] = $false
             }
-            # The loop only reaches its natural end (attempt counted up to 2, not a break) when
-            # both attempts were connection-refused — the request never reached Creator either
-            # time, which reads very differently from "it reached Creator and then broke".
-            $bothAttemptsRefused = ($attempt -ge 2) -and ($null -ne $sendError) -and (Test-IsConnectionRefused $sendError)
+            # Refused means the request reached no one, however many sends there were (a
+            # not_responding retry above re-resolves without sending).
+            $sendRefused = ($null -ne $sendError) -and (Test-IsConnectionRefused $sendError)
+
+            # Windows found gone are dropped for good — the session never follows a window to
+            # another process (design D6).
+            foreach ($gone in @($resolution.Gone)) {
+                $attached = @($attached | Where-Object { -not (Test-McpInstanceMatches $_ $gone) })
+            }
 
             if ($null -eq $resolution.Target) {
                 $writer.WriteLine((New-McpToolErrorJson -Id $requestId -Code $resolution.Code -Message $resolution.Message -Detail $resolution.Detail))
@@ -1409,13 +1916,10 @@ function Start-McpBridgeLoop
 
             $target = $resolution.Target
             if ($null -ne $sendError) {
-                if ($bothAttemptsRefused) {
-                    # Both attempts were connection-refused: the request never reached Creator at
-                    # all (as opposed to reaching it and then the connection breaking), so nothing
-                    # was applied — a plain retry is safe, not just a state query.
+                if ($sendRefused) {
                     $writer.WriteLine((New-McpToolErrorJson -Id $requestId -Code 'creator.connection_lost' -Message (
                         "This call did not reach MuLiN Creator (port $($target.port), pid $($target.pid) refused the " +
-                        'connection both times) — nothing was applied. Retry the same call.') `
+                        'connection) — nothing was applied. Retry the same call.') `
                         -Detail ([ordered]@{ port = [int]$target.port; pid = [int]$target.pid; reason = $sendError.Exception.Message })))
                 } else {
                     $writer.WriteLine((New-McpToolErrorJson -Id $requestId -Code 'creator.connection_lost' -Message (
@@ -1427,14 +1931,18 @@ function Start-McpBridgeLoop
                 continue
             }
 
+            # The call reached Creator. An automatically chosen window becomes attached now.
+            if ($resolution.AutoAttached) {
+                $attached += [pscustomobject]@{ port = [int]$target.port; pid = [int]$target.pid
+                    projectPath = (Get-McpLockField $target 'projectPath'); title = (Get-McpLockField $target 'title') }
+                $autoAttachAvailable = $false
+            }
+
             $text = [Text.Encoding]::UTF8.GetString($sendResult.Bytes)
             $resolved = Resolve-McpResponseLine -StatusCode $sendResult.StatusCode -BodyText $text -RequestId $requestId -HasId $true
 
             if (Test-McpUnknownToolResponse $resolved.Line) {
-                $windowVersion = ''
-                if ($null -ne $target.PSObject.Properties['version']) {
-                    $windowVersion = [string]$target.version
-                }
+                $windowVersion = Get-McpLockField $target 'version'
                 $writer.WriteLine((New-McpToolErrorJson -Id $requestId -Code 'creator.tool_unsupported' -Message (
                     "The MuLiN Creator this call went to (version $windowVersion) does not have the tool '$toolName'. " +
                     "This plugin's tool list was taken from Creator $($catalog.CreatorVersion). Tell the user; " +
@@ -1443,22 +1951,26 @@ function Start-McpBridgeLoop
                 continue
             }
 
-            <#
-                The call reached Creator — that window is now the session's current target.
-                $target is the lock as read BEFORE this call, so its projectPath can still be
-                the project the window had open before an open_project/create_project call just
-                changed it. Re-reading the lock directory now and matching by port and pid picks
-                up that change immediately, instead of waiting for some later call to refresh it
-                (spec §5: re-read the window's lock file on every successful tools/call). Falls
-                back to $target itself if the lock cannot be found fresh (window closed between
-                the response and this read).
-            #>
-            $freshAfterCall = @(Get-McpLockInfos -LockDirectory $lockDirectory)
-            $refreshedCurrent = @($freshAfterCall | Where-Object { Test-McpInstanceMatches $target $_ }) | Select-Object -First 1
-            if ($null -ne $refreshedCurrent) {
-                $current = $refreshedCurrent
+            # The window was closed on request — this session no longer holds it.
+            $dropTarget = ($toolName -eq 'close_creator') -and (Test-McpToolResultOk -Line $resolved.Line)
+            if ($dropTarget) {
+                $attached = @($attached | Where-Object { -not (Test-McpInstanceMatches $_ $target) })
+                $autoAttachAvailable = $false
             } else {
-                $current = $target
+                <#
+                    Re-read the window's lock now: an open_project/save_project_as in this very
+                    call may have changed its project, and the attached entry carries the project
+                    path and title that "window" matches against once the window is gone.
+                #>
+                $fresh = @(Get-McpLockInfos -LockDirectory $lockDirectory | Where-Object { Test-McpInstanceMatches $target $_ }) | Select-Object -First 1
+                if ($null -ne $fresh) {
+                    foreach ($entry in $attached) {
+                        if (Test-McpInstanceMatches $entry $fresh) {
+                            $entry.projectPath = Get-McpLockField $fresh 'projectPath'
+                            $entry.title = Get-McpLockField $fresh 'title'
+                        }
+                    }
+                }
             }
 
             if ($null -ne $resolved.Line) {
@@ -1469,6 +1981,16 @@ function Start-McpBridgeLoop
                 $writer.WriteLine((New-McpRpcErrorJson -Id $requestId -Code -32603 -Message "Bridge internal error: $($_.Exception.Message)"))
             }
             $errWriter.WriteLine($_.ScriptStackTrace)
+        }
+    }
+
+    # stdin closed — the client session ended. Let go of every window (best effort); a window
+    # that misses this notices on its own once this process is gone.
+    $finalHeaders = New-McpSessionHeaders -Identity $identity -ClientName $clientName -ClientVersion $clientVersion
+    foreach ($entry in $attached) {
+        $lock = @(Get-McpLockInfos -LockDirectory $lockDirectory | Where-Object { Test-McpInstanceMatches $entry $_ }) | Select-Object -First 1
+        if ($null -ne $lock) {
+            [void](Send-McpSessionMethod -HttpClient $httpClient -Lock $lock -Method 'mulin/detach' -Headers $finalHeaders)
         }
     }
 }

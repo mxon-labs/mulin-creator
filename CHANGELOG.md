@@ -12,6 +12,164 @@ version its tool list came from, and the version of every Creator window. If you
 is older than an entry requires, you have two moves: upgrade Creator, or check out the
 plugin version that matches it (`git checkout v0.1.0`).
 
+## 0.3.0 — 2026-12-03
+
+**Requires MuLiN Creator TBD (the release that adds the menu, file dialog, screenshot, C++
+editor and library tools)** — with an older Creator everything from 0.2.0 still works, and the tools added
+below answer that this Creator does not have them.
+
+### Added
+
+- The AI can run main menu and project tree right-click menu items, so work that only had a menu
+  entry no longer needs you at the mouse. Items that talk to the device go through a separate
+  tool, so the AI asks before they run.
+- When a step needs a file or folder, the AI gives the path itself — no file picker opens on your
+  screen. If it gave none, the picker is cancelled and the AI is told what was asked.
+- The AI can read and fill the docked panels (project browser, messages, watch list and others)
+  and widgets on every page, not just the editors it could reach before.
+- The AI can take a screenshot of the Creator window, a page, a panel or a dialog — the C++
+  editor included — even while Creator is behind other windows.
+- The AI can type, move the cursor and run editor commands in the C++ editor the way you would,
+  so it can check completion, parameter hints and diagnostics as they appear. It never touches
+  your clipboard, and never moves your keyboard focus while you are typing elsewhere.
+- The AI can work with libraries: list the packages installed on this PC, install and uninstall
+  them, and add, change and remove a project's library references. Function blocks, functions
+  and data types that come from a library are marked as such. Asking to read or change a library
+  function block or function, or to change a library data type, now explains why it can't and
+  points to the library's document page.
+- In a library project the AI can set the package's name, version, author and platforms, choose
+  which items are published, and tell the test app apart from the library — test app pages
+  carry `/testApp` in their path.
+- Calling a private method from outside its function block is reported as soon as the AI places
+  the box, not only when the package is exported.
+- The AI can put function blocks, functions and data types in namespaces, move them between
+  namespaces, and set the namespaces a POU or the whole project opens for short names. Ladder,
+  variables and C++ code follow the move; a function block, function or data type in a library
+  can't be moved.
+- The AI can read and change the redundancy setting that lets your program request a switchover
+  with `Redundancy.Switchover`.
+- The AI can create folders in the project browser and move POUs, data types, global variable
+  tables and whole folders between them — before, everything it made stayed at the top of the tree.
+  It can also set a folder's namespace properties and move everything in a folder into a namespace
+  in one step, which a single undo reverses.
+
+### Changed
+
+- The AI knows the renamed system variables: `Controller.Running`, `Project.Name` and
+  `Main.ExecutionCount` instead of `System.Status.Running`, `System.Project.Name` and
+  `System.Tasks.Main.ExecutionCount`, and it reads a communication item's state from the
+  variable named after it (`ModbusTcpClient1.Connected`, `EtherCAT.Slaves[1].AlState`). Needs
+  the Creator that adds those variables; with an older Creator the AI's names will not resolve.
+
+## 0.2.0 — 2026-11-04
+
+**Requires MuLiN Creator TBD (the release that adds the status bar connection display and
+`read_output`)** — with an older Creator the AI can still attach windows by project, but the status
+bar shows nothing, a call made right after Creator starts can still close it, and the tools added
+below answer that this Creator does not have them.
+
+### Added
+
+- With several Creator windows open, tell the AI which project to work in and it attaches that
+  window. A session can attach more than one window — to copy from project A into project B, for
+  instance — and then every call names its window, so an edit meant for B never lands in A.
+- Several AI sessions can work in the same Creator window at once, such as one editing and one
+  watching values.
+- The AI can start a Creator of its own and close it again, so a start-work-close cycle runs
+  without anyone at the keyboard. Dialogs already open in a newly started window are reported to
+  you instead of being answered.
+- Creator's status bar shows "MCP connected" while AI sessions are attached to that window;
+  hovering lists each client.
+- The AI can read any output pane — build errors, compiler output, the runtime console and search
+  results — with `read_output`.
+- The AI can look up an instruction before placing it (`get_instruction`): its pins in order, the
+  types each pin accepts, and whether your device supports it.
+- Device status tells the AI the device model and Runtime version, the fault code and message when
+  the PLC stopped on a fault, and why the last connection attempt failed.
+- The AI can add many variables of different types in one call, insert up to 1024 networks at
+  once, and read a whole array without naming each element.
+- The AI reads and writes TIME, DATE, time-of-day, enumeration and CHAR values in the notation the
+  watch window uses, and NaN or infinity in REAL values comes back exactly as the device holds it.
+- Build errors tell the AI which POU, network and variable they point to.
+- The AI can read, fill and clear Creator's watch windows (Watch List 1–4), so values it wants you
+  to keep an eye on show up on your screen. Its additions and removals undo with Ctrl+Z in that
+  watch window.
+- When your Creator is a different version from the one this plugin's tool list came from, the AI
+  is told so, instead of finding out when a tool is missing.
+
+### Changed
+
+- When a window the AI was working in closes, it tells you and stops instead of moving on to
+  another window.
+- Opening a project that is already open in that window succeeds instead of failing.
+- Starting or stopping the PLC answers once the device has actually changed state, not with the
+  state from just before.
+- Arguments and fields named `kind` are renamed after what they mean: `pouType` (`list_pous`,
+  `add_pou`, `delete_pou`), `dutType` (`list_duts`, `get_dut`, `add_dut`), `matchType`
+  (`search_manual` results) and `type` (`list_bookmarks` entries). Saved prompts or scripts that
+  pass `kind` must use the new names.
+- CONCAT's extra inputs are named IN3, IN4… like those of the other boxes that take more inputs,
+  instead of S1, S2…. Projects saved with the old names keep their values when opened, but tool
+  calls and saved prompts or scripts that name S1, S2… are now refused and must use IN3, IN4….
+- A task interval and a watchdog time are now a whole number with a unit — `interval` with
+  `intervalUnit` and `time` with `timeUnit` (`ms` or `us`) — in `add_task`, `list_tasks` and the
+  `/tasks/<name>/trigger` and `/tasks/<name>/watchdog` object data, in place of `intervalMs` and
+  `timeMs`. On a Linux device both can be set in microseconds from 100 µs; a Windows device takes
+  milliseconds only. Saved prompts or scripts that pass `intervalMs` or `timeMs` must use the new names.
+
+### Fixed
+
+- After "Save As", the AI could end up working in the wrong window with several windows open.
+- A tool call made right after Creator started could close Creator; it now waits until Creator
+  is ready.
+- Adding a CHAR or WCHAR array reported a failure yet left the variable behind, or quietly created
+  a different type. It is now refused before anything is added — use STRING or WSTRING instead.
+- For an instruction that has both a return value and outputs, `get_instruction` listed the outputs
+  before the return value, the reverse of the pins on the placed box.
+- Writing a whole array into a MOVE or SIZE_OF box was reported as an error although the program
+  builds and runs.
+- When starting the simulator failed on a build error, the AI was told the download failed; it now
+  gets the build errors.
+- Writing an enumeration value whose member name has an underscore, such as `S_RUN`, wrote an empty
+  value instead.
+- `add_dut` and `update_dut` took an array range on a typedef, which the generated code then
+  dropped, so variables of that type held a single value. A non-empty `array` on a typedef is now
+  refused, as on the Creator screen — to get an array of a typedef, give the variable or struct
+  member the array instead. `update_dut` with an empty `array` now turns off such an array left in
+  an older file; it used to be refused.
+- When Creator raised a dialog in the middle of a call — opening a redundancy project with no
+  secondary controller, for instance — that call and every call after it hung until the client
+  gave up (30 minutes). The call now returns within a couple of seconds with `creator.busy` and the dialog's buttons.
+  Opening such a project no longer raises the dialog at all; the result warns instead.
+
+### Removed
+
+- `use_creator_instance` — `attach_creator` takes its place.
+- `read_console` — `read_output` takes its place.
+- `navigate_history`.
+
+## 0.1.4 — 2026-10-31
+
+**Requires a Creator 1.0.3 build from 2026-10-30 or later** — earlier builds have no Virtual IP
+settings and no user global variable tables.
+
+### Added
+
+- The AI can set up redundancy Virtual IP: the one address the pair shares so HMIs reach
+  whichever device is Active, and the option to connect Creator through it. In that mode a
+  download reaches the Active device only, and the AI tells you the Standby keeps its old program.
+- The AI can work with user global variable tables — list, add, change and remove variables in
+  a table you name, and open a table as a page.
+- The AI knows the wider counter and timer boxes (`CTU_DINT`, `TON_LTIME` and the like) and
+  picks one when a value outgrows INT or TIME.
+
+### Changed
+
+- `RETURN` is now allowed in a program, and the AI uses it to skip the rest of that program
+  instead of jumping to a label at the end.
+- Variable names the AI writes into ladder take the case they were declared in, the same way
+  the editor's autocomplete does, even when you name them in another case.
+
 ## 0.1.3 — 2026-09-28
 
 **Requires a Creator 1.0.2 build from 2026-09-18 or later** — if your Creator is older than

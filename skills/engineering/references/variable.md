@@ -10,6 +10,22 @@ Add, change and remove with `add_variable`·`update_variable`·`delete_variable`
 `scope: "pou"` those three need that POU's editor open** — `open_page` on
 `/pou/<kind>/<name>` first. `list_variables` does not; it reads the model directly.
 
+### Global variables can sit in several tables
+
+Besides the default table (`Global`) a project can have user global variable tables. A
+global variable name is **unique across all of them**, and `table` picks the one you mean:
+
+- `list_variables` (`scope: "global"`) without `table` returns every table, and each entry
+  carries its `table`.
+- `add_variable` without `table` adds to the default table — pass `table` to put it in a
+  user table.
+- `update_variable` and `delete_variable` without `table` act on whichever table holds the
+  name. If the same name sits in two tables (an error state the build reports as EMD06009),
+  they refuse with `variable.ambiguous_table` and list the tables — pass `table` to pick one.
+- An empty `table` (`""`) means the same as leaving it out.
+- The global `add_variable`, `update_variable` and `delete_variable` replies carry the
+  `table` they acted on.
+
 ### A bad address or initial value is dropped, not stored
 
 If the address or the initial value doesn't parse, **it is not applied at all.** The field
@@ -41,6 +57,39 @@ ladder usage before deleting, so the warning is unconditional. It isn't evidence
 something is wrong, and it isn't noise either: if the variable *was* in use,
 `build_project` is where that shows up. Build after deleting.
 
+### System variables are named after the project tree
+
+The runtime fills in read-only variables named after what they describe — no common root,
+no `System.` prefix:
+
+| Variable | Type | Example |
+|---|---|---|
+| `Controller` | `ControllerStatus` | `Controller.Running`, `Controller.Redundancy.IsPrimary` |
+| `Project` | `ProjectInfo` | `Project.Name`, `Project.Version[0]` |
+| one per task, named like the task | `TaskStatus` | `Main.ExecutionCount` |
+| one per communication item, named like the item | the item's own type | `ModbusTcpClient1.Connected`, `OpcUaServer1.ConnectionCount` |
+| `EtherCAT` (the EtherCAT master, when the project has one) | `EtherCatMaster` | `EtherCAT.State`, `EtherCAT.Slaves[1].AlState` |
+
+- **Renaming a task or a communication item renames its variable.** Read the current name
+  from `list_variables` with `scope: "system"` instead of guessing it.
+- **Communication item types are the item itself**: `ModbusTcpClient`, `OpcUaClient`,
+  `ModbusTcpServer`, `OpcUaServer`, `WebServer`, `EtherCatMaster`. They share `Active`,
+  `State` (`DeviceState`), `LastError` (`DeviceError`) and `LastErrorTime`; the rest is
+  per type — read it with `get_dut`.
+- **`EtherCAT.Slaves[n]` is the slave at ring position `n - 1`** (`ARRAY[1..128]`), not
+  the order in the device tree, and a slave's name never becomes a variable. Slaves past
+  128 have no entry.
+- **Types are listed and returned without the `Mulin.` root** (`ControllerStatus`,
+  `Redundancy.Status`, `DeviceState#Running`); the full name (`Mulin.DeviceState`) is
+  accepted too.
+- **`Controller`, `Project` and the type names above are reserved** — they can't name a
+  variable, POU, task or communication item, and a task name that matches a global
+  variable or POU fails the build. `EtherCAT` is kept for the master even when EtherCAT
+  is not used. A global variable of a communication device type (`ModbusTcpClient` and
+  so on) fails the build — those types are for system variables only.
+- **In C++ POUs, don't write `using namespace mulin;`** — a communication item's name can
+  then collide with a type name. Qualify the type (`mulin::DeviceState`) instead.
+
 ## Live values
 
 - `read_variable_values` — the value **at the moment you call**. Use it to sample a number
@@ -53,6 +102,10 @@ something is wrong, and it isn't noise either: if the variable *was* in use,
   period; `read_watched_values` is the only way the collected value and its history come
   back; `unwatch_variables` takes paths off and **discards their history**, so re-watching
   a path starts from empty.
+- `get_watch_list` · `add_to_watch_list` · `remove_from_watch_list` — **the person's watch
+  windows on screen, not the list above.** Use them when the person should see the values;
+  they don't feed `read_watched_values`, and `watch_variables` never shows on screen. Rows
+  are not de-duplicated, so read the window before adding to it.
 
 **None of this needs the person's monitoring toggle to be on.** `watch_variables`,
 `read_variable_values` and `write_variable_values` do need a project open and the device
