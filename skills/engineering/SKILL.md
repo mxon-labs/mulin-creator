@@ -86,8 +86,8 @@ you" below.
   `list_pous`·`list_duts` return `Conveyor.Belt` with `namespace: "Conveyor"` — pass that
   qualified `name` to every other tool (page paths, `pou`, `dataType`, ladder `function`).
   The bare `Belt` is only visible inside a POU of the same namespace, or one whose USING
-  list opens it (`update_pou`, see `references/pou.md`). Global variables
-  can't have a namespace (`namespace.unsupported`), and neither can a PRG.
+  list opens it (`update_pou`, see `references/pou.md`). A PRG has no namespace. A global
+  variable takes its namespace from its table — see `references/variable.md`.
 - **One call is one unit.** Even when a call spans several nodes or members, if any one of
   them fails validation **nothing at all is written** — nothing is left half-changed.
   Failure doesn't stop at the first item either; it is collected per path, so read the

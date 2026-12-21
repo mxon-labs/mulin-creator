@@ -12,13 +12,15 @@ Add, change and remove with `add_variable`·`update_variable`·`delete_variable`
 
 ### Global variables can sit in several tables
 
-Besides the default table (`Global`) a project can have user global variable tables. A
-global variable name is **unique across all of them**, and `table` picks the one you mean:
+A new project starts with one table named `Global`, but it is an ordinary table: the user
+can rename or delete it, add more, or have none at all. A global variable name is **unique
+across all tables**, and `table` picks the one you mean:
 
 - `list_variables` (`scope: "global"`) without `table` returns every table, and each entry
-  carries its `table`.
-- `add_variable` without `table` adds to the default table — pass `table` to put it in a
-  user table.
+  carries its `table`. With no tables it returns an empty list.
+- `add_variable` without `table` adds to `Global`, or to the first table when there is no
+  `Global` — pass `table` to pick another. With no tables at all it refuses with
+  `variable.no_global_table`: ask the user to create a table in Creator's project explorer.
 - `update_variable` and `delete_variable` without `table` act on whichever table holds the
   name. If the same name sits in two tables (an error state the build reports as EMD06009),
   they refuse with `variable.ambiguous_table` and list the tables — pass `table` to pick one.
@@ -56,6 +58,15 @@ Every successful delete carries `variable.deleted_may_be_in_use` — the tool do
 ladder usage before deleting, so the warning is unconditional. It isn't evidence that
 something is wrong, and it isn't noise either: if the variable *was* in use,
 `build_project` is where that shows up. Build after deleting.
+
+### A global variable's namespace belongs to its table
+
+Any global variable table, `Global` included, can carry a namespace (`list_variable_tables`,
+`update_variable_table`). Variable tools don't take
+`namespace` — put the variable in a table that has one. `list_variables` returns the short
+`name` with `namespace` beside `table`; live-value paths and ladder operands use the full
+name `Conveyor.Speed`. Changing a table's namespace rewrites ladder and settings references
+in one undo step, but a C++ body that uses the bare `Speed` is left as is — build afterwards.
 
 ### System variables are named after the project tree
 

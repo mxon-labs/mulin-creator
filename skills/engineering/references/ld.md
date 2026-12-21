@@ -111,6 +111,13 @@ the server still demands it**, as a check that the element is the kind you think
   writing to it is not open in this contract (`ld.element_not_supported`). A network that
   contains one doesn't round-trip.
 
+### Calling a program from a box
+
+Inside a PRG, a box whose `function` is another PRG's name calls that program — its pins are
+the callee's `INPUT`/`IN_OUT`/`OUTPUT` variables and there is no `instance`. `get_ld_networks`
+reads the box back with the same name. Which PRGs may be called is in `references/pou.md`;
+the build, not the insert, rejects a callee that sits in a task.
+
 ### Loops are boxes too
 
 `function` accepts `FOR`·`NEXT`·`BREAK`. Case is ignored and read normalizes to uppercase.

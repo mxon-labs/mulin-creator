@@ -93,9 +93,10 @@ ones don't behave the way a GUI user would expect.
   can write `Belt` or `State#Active`. Only direct members open: `Conveyor` doesn't open
   `Conveyor.Inner`. `list_pous` shows a POU's list; the project-wide list is the
   `usingNamespaces` key of `/info` in `update_object_data`.
-- **The short name is input only.** Ladder and variable tools write it back out as the
-  qualified name (`Conveyor.Belt`), so the saved project never depends on USING and later
-  reads show the long form. Don't treat that as your edit being changed.
+- **What you write is what is saved.** Ladder, variable and DUT tools store `Belt` as `Belt`
+  and `Conveyor.Belt` as `Conveyor.Belt`, and reads give back the same text. A short name
+  depends on the USING list of the place it is written in: if a later change hides it, the
+  text stays and the build or code check reports it.
 - **`update_pou` replaces the whole list** — send every namespace you want kept; `[]`
   removes them all, and omitting the field leaves it alone. It also takes `namespace`
   (same as `rename_pou`) and `description`, and `before` sent back undoes the call.
@@ -110,6 +111,26 @@ ones don't behave the way a GUI user would expect.
 - **In C++, USING does not enforce the no-shadowing rule** that ladder and variables follow
   — a C++ local can still hide a name it opens. See the manual's namespace page for the
   exact scope.
+
+## A program can call another program
+
+**A PRG that is not in any task can be called from another PRG** — never from an FC or FB
+(build error `EMD02247`), and never one that a task already runs (`EMD02248`, raised on both
+the call and the task so fixing either side clears it). `list_pous` marks every PRG with
+`inTask`; pick a callee whose `inTask` is `false`, or take it out of its task first.
+
+- **A called PRG takes parameters from its own variable table.** Its `INPUT`, `IN_OUT` and
+  `OUTPUT` rows become the pins of the call, exactly as for an FC; there is no instance. A PRG
+  with an `IN_OUT` cannot go into a task at all.
+- **From ladder**, the call is a box whose `function` is the PRG name (see `references/ld.md`).
+- **From C++**, `#include "Pou/Prg/<Name>/<Name>.h"` (with the project-tree folder before
+  `<Name>` when the PRG sits in one) and call `<Name>(inputs…, in-outs…, outputs…)`. The include
+  is what links the two — without it the build does not know about the call. A fault in the
+  called PRG arrives as a thrown `mulin::exception`.
+- **The called PRG keeps its own variables between scans.** It is still one program with one
+  set of variables, not a fresh copy per call — two callers share it.
+- **A PRG that is never called and in no task is flagged in the project tree.** That is the
+  only thing marking dead programs; the build does not.
 
 ## The variable table belongs to a POU
 

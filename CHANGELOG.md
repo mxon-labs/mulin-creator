@@ -12,6 +12,29 @@ version its tool list came from, and the version of every Creator window. If you
 is older than an entry requires, you have two moves: upgrade Creator, or check out the
 plugin version that matches it (`git checkout v0.1.0`).
 
+## 0.3.1 — 2026-12-21
+
+**Requires MuLiN Creator TBD (the release that adds program calls, namespaces on global variable
+tables and the `.mcproj` project file)** — with an older Creator the AI's advice below does not
+match what Creator does: names come back qualified, global variables refuse a namespace, and a
+program box is not a call.
+
+### Added
+
+- The AI can call one program from another: it places a box named after a program that is not
+  in a task, reads such boxes back by that name, and sees in the program list which programs a
+  task already runs, so it does not pick one that cannot be called.
+- The AI can put global variables in a namespace by putting them in a global variable table that
+  has one, and it uses the full name in ladder operands and live values.
+
+### Changed
+
+- Names are saved the way the AI typed them. A short name stays short instead of being rewritten
+  to its qualified form, so the AI no longer reads back a name it did not write.
+- The `Global` variable table is no longer special: the AI handles a project where it was renamed
+  or deleted, and asks you to create a table when a project has none.
+- The AI opens and attaches projects saved as `.mcproj` files, as well as the older `.mdp` files.
+
 ## 0.3.0 — 2026-12-03
 
 **Requires MuLiN Creator TBD (the release that adds the menu, file dialog, screenshot, C++

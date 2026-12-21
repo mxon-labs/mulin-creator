@@ -14,7 +14,7 @@ segment is `page.path_invalid` rather than an empty result — `"/pou"` is right
 | Path | |
 |---|---|
 | `/projectProperty` · `/globalVariable` · `/systemVariable` · `/addressComment` | Single page |
-| `/globalVariable/<table>` | A user global variable table — `/globalVariable` itself is the default table |
+| `/globalVariable/<table>` | A global variable table — `/globalVariable` alone is the table named `Global`, if there is one |
 | `/dut/struct\|enum\|typedef/<name>` | System data types live in the same place, listed without the `Mulin.` root (`/dut/enum/DeviceState`, `/dut/struct/Redundancy.Status`); the full name `Mulin.DeviceState` opens the same page |
 | `/pou/prg\|fc\|fb/<name>` | One page per POU, whatever language it holds |
 | `/task/configuration` · `/task/monitoring` | |

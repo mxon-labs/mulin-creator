@@ -22,6 +22,9 @@ Every path starts at the project root `/` — a path without the leading slash i
 - **Only `trigger.type` and `programs.names` are read-only** (registering/removing a
   program is the job of `add_prg_to_task`/`remove_prg_from_task`). Writing to them gives
   `data.read_only`.
+- **A PRG that another PRG calls must stay out of every task.** `add_prg_to_task` accepts it
+  anyway — the build then fails with `EMD02248` on both the task and the call. Check
+  `inTask` in `list_pous` before registering, and see `references/pou.md`.
 - **Structure and values are split.** Create, delete and rename are `add_task`,
   `delete_task`, `rename_task`; registering and unregistering a program are
   `add_prg_to_task`, `remove_prg_from_task`. Priority, comment and period go through

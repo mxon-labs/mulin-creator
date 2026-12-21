@@ -315,7 +315,7 @@ function Get-McpInstanceCandidates
 <#
 .SYNOPSIS
     The locks a "window" string names. Tried in order, and the first step that matches anything
-    wins: (1) all digits — the port; (2) a project path — a .mdp file is compared by its parent
+    wins: (1) all digits — the port; (2) a project path — a project file (.mcproj, or the older .mdp) is compared by its parent
     directory, since a lock's projectPath is the project directory; (3) the project title,
     ignoring case.
 #>
@@ -332,7 +332,7 @@ function Select-McpLocksByTarget
     }
 
     $pathText = $text
-    if ($pathText -match '\.mdp$') {
+    if ($pathText -match '\.(mcproj|mdp)$') {
         $pathText = Split-Path -Parent $pathText
     }
     $wanted = ConvertTo-ComparablePath $pathText
@@ -1051,7 +1051,7 @@ function Get-McpBridgeExtraTools
             inputSchema = [ordered]@{
                 type                 = 'object'
                 properties           = [ordered]@{
-                    project   = [ordered]@{ type = 'string'; description = 'Project name or project path (.mdp file or its folder) open in the window.' }
+                    project   = [ordered]@{ type = 'string'; description = 'Project name or project path (.mcproj file, older .mdp file, or its folder) open in the window.' }
                     pid       = [ordered]@{ type = 'integer'; description = 'Process id of the window.' }
                     port      = [ordered]@{ type = 'integer'; description = 'Port of the window, from list_creator_instances.' }
                 }
@@ -1070,7 +1070,7 @@ function Get-McpBridgeExtraTools
             inputSchema = [ordered]@{
                 type                 = 'object'
                 properties           = [ordered]@{
-                    project = [ordered]@{ type = 'string'; description = 'Path of a .mdp project file to open in the new window.' }
+                    project = [ordered]@{ type = 'string'; description = 'Path of a project file (.mcproj, or the older .mdp) to open in the new window.' }
                 }
                 additionalProperties = $false
             }
@@ -1757,7 +1757,7 @@ function Start-McpBridgeLoop
                     $fullProject = Resolve-McpProjectArgument -Project $projectArg -BaseDirectory (Get-Location).ProviderPath
                     if ($null -eq $fullProject) {
                         $writer.WriteLine((New-McpToolErrorJson -Id $requestId -Code 'project.file_not_found' -Message (
-                            "No project file at '$projectArg'. Give the path of an existing .mdp file, or omit project.")))
+                            "No project file at '$projectArg'. Give the path of an existing project file (.mcproj or .mdp), or omit project.")))
                         continue
                     }
                     $projectArg = $fullProject
